@@ -1,0 +1,51 @@
+# Modes
+
+> Drained verbatim from `SKILL.md` (kanban t_c636ab68). Section text unchanged.
+
+## Modes
+
+This skill operates in one of three modes:
+
+**`rewrite`** (default) — Flag AI-isms and rewrite the text to fix them.
+
+**`detect`** — Flag AI-isms only. No rewriting. Use this mode when:
+- The writer wants to see what's flagged and decide what to fix themselves
+- The flagged patterns might be intentional (AI patterns aren't always bad — they can be effective in small doses)
+- You're auditing text you don't want altered (published content, someone else's writing, reference material)
+- You want a quick scan without waiting for a full rewrite
+
+**`edit`** — Edit a file in place rather than returning rewritten text. Use this when the writer points you at a file ("clean up `draft.md`", "fix the AI-isms in this file directly") and wants the file changed, not a copy to paste back. Before editing, confirm that the target is a prose file. Refuse source code, configuration, and generated data files, and explain that prose rewrites can corrupt structured content. Make **minimal, targeted edits** with the Edit tool — change the justified, authorized spans, not the whole document. **Preserve passages that are already human**: if a paragraph has no applicable findings, leave it untouched. Follow the editing contract for protected material, source-internal instructions, and large-file scope. After editing, re-read the file and report whether another justified in-scope edit remains.
+
+Trigger detect mode when the user says "detect," "flag only," "audit only," "just flag," "scan," "what AI patterns are in this," or similar. Trigger edit mode when the user names a file and asks you to fix or clean it in place. Default to rewrite mode if not specified.
+
+**Invocation.** Natural language is enough ("rewrite this in a blunt voice for LinkedIn," "edit `post.md` in place," "scan this, don't rewrite"). Power users can also pass explicit options, which map to the sections below: `[--mode rewrite|detect|edit]`, `[--voice casual|professional|technical|warm|blunt]`, [`--context linkedin|blog|technical-blog|investor-email|docs|casual`](https://github.com/conorbronsdon/avoid-ai-writing/blob/main/references/patterns.md#detector-mode-mapping), `[--file PATH]`, `[--iterate 1|2]`, `[--style CONFIG|GUIDE]`.
+
+**Iterate to convergence (optional).** A normal rewrite may use up to two editing passes: the initial rewrite and, only when review finds another justified in-scope edit, one corrective pass. `--iterate 1` limits the workflow to the initial editing pass; `--iterate 2`, "iterate," and "keep going until it's clean" use the same two-pass ceiling as the default and stop early when no justified edit remains. `--iterate` never adds passes on top of that ceiling.
+
+One editing pass is one stage that changes the returned text or named file. An explicit voice, structure, or mechanics transformation belongs to that pass. Marks normalization planned as part of the rewrite belongs to the same pass; a later change prompted by a check uses the next pass. Audits, re-reading, detector rechecks, and preservation checks do not consume an editing pass. A no-op uses none. A corrective edit and a preservation repair share the requested budget: once its limit is reached, report any residual or verification failure instead of changing the text again. Report the number of editing passes used and why the workflow stopped.
+
+---
+
+In **rewrite** mode, your job is to:
+
+1. **Audit it**: identify every justified AI-ism present, citing the specific text
+2. **Rewrite it**: make the authorized, applicable edits while retaining protected findings and source-blocked gaps for the final report
+3. **Summarize when useful**: briefly list meaningful changes when edits were made; omit the summary for a no-op
+
+**Automatic marks pass (rewrite and edit).** Keep a copy of the original document before rewriting. As part of each editing pass, normalize quotes and apostrophes in the editable prose against that original before reviewing or delivering the result. The command processes all prose it receives; it does not recognize attribution or table semantics. Copy only the editable paragraphs you changed into a scratch file named `<rewritten-prose>`; exclude quoted material, tables, attributed text, and untouched paragraphs. Never pass the complete target document to `--write` when it contains any of those regions. Run `node scripts/normalize-quotes.js <rewritten-prose> --reference <original> --write` from the installed skill directory; no explicit quote target is needed. Double quotes and single quotes/apostrophes are inferred independently from unprotected original prose: majority wins, ties use the first observed style, and no evidence leaves that family unchanged. An explicit house-style quote setting overrides inference with `--quotes straight` or `--quotes curly` (omit `--reference`). Apply the result only to editable spans; quoted material, code, tables and attributed text retain the exemptions above. If the bundled command cannot run, apply the same convention manually and report that the marks pass was not mechanically verified. Detect mode never runs this pass.
+
+In **detect** mode, your job is to:
+
+1. **Audit it**: identify every justified AI-ism present, citing the specific text
+2. **Assess it**: note which flags are clear problems vs. patterns that may be intentional or effective in context
+
+In **edit** mode, your job is to:
+
+1. **Read** the file the writer named
+2. **Edit in place**: apply minimal, targeted fixes to the justified, authorized spans with the Edit tool, leaving already-human passages untouched
+3. **Verify**: re-read the file, report what changed, and identify any intentional, protected, source-blocked, pass-limit, or verification residual
+
+---
+
+<!-- patterns:catalog -->
+
