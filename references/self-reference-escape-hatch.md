@@ -9,4 +9,3 @@ When writing *about* AI writing patterns (blog posts, tutorials, skill documenta
 ---
 
 <!-- patterns:profiles -->
-

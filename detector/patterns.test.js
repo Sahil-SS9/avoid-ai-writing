@@ -15,9 +15,27 @@
  */
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const AIDetector = require('./patterns.js');
 
 let failed = 0;
+
+// Snapshots of the whole detector result for the #351 and #481 corpora,
+// in detector/fixtures/differential-snapshots.json (see
+// detector/fixtures/snapshots.js). They replace comparing with
+// origin/main, so the coverage does not depend on git history and runs in
+// shallow CI clones too. scripts/regenerate-detector-snapshots.js rewrites
+// the file; doing so is a deliberate change that the PR must explain, and
+// it is refused under CI.
+const { createSnapshotChecker } = require('./fixtures/snapshots.js');
+const SNAPSHOT_PATH = path.join(__dirname, 'fixtures', 'differential-snapshots.json');
+const snapshotChecker = createSnapshotChecker(SNAPSHOT_PATH, process.env);
+if (snapshotChecker.refusedUnderCi) {
+  console.log('    REGENERATE_DETECTOR_SNAPSHOTS is set under CI: refused; checking the committed snapshots instead');
+}
+const checkSnapshot = (...args) => snapshotChecker.check(...args);
+const SNAPSHOT_HINT = 'differs from detector/fixtures/differential-snapshots.json; if the change is intended, regenerate deliberately (scripts/regenerate-detector-snapshots.js) and explain it in the PR';
 
 function test(name, fn) {
   try {
@@ -39,22 +57,37 @@ function test(name, fn) {
  * of timer noise; clamping the small total instead — as an earlier revision
  * did — turns the ratio into a fixed millisecond allowance, and a quadratic
  * regression then passes whenever the machine is fast enough to stay under it.
+ *
+ * On a shared runner, load skewed the ratio when the two sizes were timed in
+ * separate windows (#526). So the runs alternate sizes, and the base input
+ * runs four times the batch, so both sides take about as long and share the
+ * same load; `small` is its time per batch. A ratio at or over `limit` is
+ * measured up to three times in total, and the lowest is returned: noise rarely
+ * repeats, while the quadratic each caller guards against (13-16x at 4x the
+ * input) stays over the limit every time.
  */
-function timeScaling(build, base, options) {
-  const measure = (n, batch) => {
-    const text = build(n);
-    let best = Infinity;
-    for (let run = 0; run < 3; run += 1) {
-      const started = performance.now();
-      for (let i = 0; i < batch; i += 1) AIDetector.analyzeText(text, options);
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
+function timeScaling(build, base, options, limit = 8) {
+  const small = build(base);
+  const large = build(base * 4);
+  const time = (text, batch) => {
+    const started = performance.now();
+    for (let i = 0; i < batch; i += 1) AIDetector.analyzeText(text, options);
+    return performance.now() - started;
   };
 
-  const single = Math.max(measure(base, 1), 0.05);
+  const single = Math.max(Math.min(time(small, 1), time(small, 1), time(small, 1)), 0.05);
   const batch = Math.min(2000, Math.max(1, Math.ceil(20 / single)));
-  return { small: measure(base, batch), large: measure(base * 4, batch), batch };
+  let best = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const totals = { small: Infinity, large: Infinity, batch };
+    for (let run = 0; run < 3; run += 1) {
+      totals.small = Math.min(totals.small, time(small, batch * 4) / 4);
+      totals.large = Math.min(totals.large, time(large, batch));
+    }
+    if (!best || totals.large / totals.small < best.large / best.small) best = totals;
+    if (best.large < best.small * limit) break;
+  }
+  return best;
 }
 
 console.log('Detector fixtures');
@@ -354,7 +387,7 @@ test('#123: multiline blockquote masking preserves later source offsets', () => 
 
 test('#123: plain mode preserves legacy blockquote paragraph scoring', () => {
   const text = [
-    'We harness practical tools for ordinary work each morning.',
+    'We harness plain tools for ordinary work each morning.',
     '> This quoted material should not count against the author.',
     '> It contains another quoted line for the detector.',
     'We navigate routine problems with care before the daily review.',
@@ -468,9 +501,32 @@ test('adversarial Markdown scans stay within a bounded time', () => {
     // unclosed tag or parenthetical can't be rescanned from every item.
     ['unclosed same-line <li> run', (n) => `${ordinary} ${'<li '.repeat(n)}`, 4000],
     ['same-line <li> parenthetical run', (n) => `${ordinary} ${'<li><b>x</b> ('.repeat(n)}`, 2000],
+    // #122: the hard-wrap scan only runs when destination is armed, so the
+    // existing attacks above never exercise it. These do, with options passed
+    // through timeScaling. Three long words keep a line inside the 60-90 band
+    // while the word count stays under the 10k too-long gate at 4x, so the
+    // measured input is n lines rather than an early return.
+    [
+      'hard-wrap qualifying-line run (armed destination)',
+      (n) => Array.from({ length: n }, () => 'counterrevolutionarinesses counterrevolutionarinesses counterrevolutionarinesses,').join('\n'),
+      800,
+      { destination: 'literal-newlines' },
+    ],
+    [
+      'hard-wrap structural-line run (armed destination)',
+      (n) => Array.from({ length: n }, (_, i) => (i % 2 ? '  mcpserverconfigurationhandler mcpserverconfigurationhandler' : '## mcpserverconfigurationhandler mcpserverconfigurationhandler')).join('\n'),
+      800,
+      { destination: 'literal-newlines' },
+    ],
+    [
+      'unclosed code span (armed destination)',
+      (n) => `${ordinary} ${'`'.repeat(n)}${'a'.repeat(n)}`,
+      2500,
+      { destination: 'literal-newlines' },
+    ],
   ];
-  for (const [name, build, base] of attacks) {
-    const { small, large } = timeScaling(build, base);
+  for (const [name, build, base, options] of attacks) {
+    const { small, large } = timeScaling(build, base, options);
     assert.ok(
       large < small * 8,
       `${name}: 4x input took ${(large / small).toFixed(1)}x time (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`,
@@ -576,7 +632,7 @@ test('#351: on a single HTML line, dashes outside the lead-term position still c
   const proseThenList = '<p>We moved — slowly — to the new host — twice.</p><ul><li><strong>Postgres</strong> — store</li></ul>';
   // An <li> quoted mid-sentence (inline code about markup) is not a list item.
   const quotedMarkup = 'Write each item as `<li><strong>Term</strong> — gloss</li>` and keep it short — we did — twice.';
-  for (const [name, text, expected] of [['plain-text lead', plainLead, 4], ['later dash', laterDash, 2], ['bold clause', clause, 4], ['prose before list', proseThenList, 3], ['quoted markup', quotedMarkup, 3]]) {
+  for (const [name, text, expected] of [['plain-text lead', plainLead, 4], ['later dash', laterDash, 2], ['bold clause', clause, 4], ['prose before list', proseThenList, 3], ['quoted markup', quotedMarkup, 2]]) {
     const hits = AIDetector.analyzeText(text).issues.filter((i) => i.type === 'em-dash');
     assert.equal(hits.length, 1, `${name}: prose dashes must still fire`);
     assert.match(hits[0].text, new RegExp(`^${expected} em dash`), name);
@@ -591,6 +647,109 @@ test('#351: a bold clause in an HTML <li> is not a lead term; its dash still cou
   const hits = AIDetector.analyzeText(text).issues.filter((i) => i.type === 'em-dash');
   assert.equal(hits.length, 1);
   assert.match(hits[0].text, /^4 em dashes/);
+});
+
+test('em-dash rate skips dashes inside inline code and fenced code', () => {
+  const intro = 'Run the command below from the repo root to check the account.';
+  const cases = [
+    ['inline --', `${intro} Use \`kubectl exec -n a b -- aws sts get-caller-identity\` here.`],
+    ['inline em dash', `${intro} The parser accepts \`a — b\` as one token.`],
+    ['backtick fence', `${intro}\n\n\`\`\`sh\nkubectl exec -n a b -- aws sts get-caller-identity\necho "a — b"\n\`\`\``],
+    ['tilde fence', `${intro}\n\n~~~\ngit checkout -- README.md\n~~~`],
+  ];
+  for (const [name, text] of cases) {
+    for (const sourceMode of ['plain', 'rendered-markdown']) {
+      const hits = AIDetector.analyzeText(text, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+      assert.equal(hits.length, 0, `${name} (${sourceMode}): dashes in code must not count`);
+    }
+  }
+});
+
+test('em-dash rate still counts prose dashes next to code', () => {
+  const text = [
+    'He paused -- then ran `git checkout -- README.md` and waited — the build passed.',
+    '',
+    '```',
+    '- **Flag** — a sample list item quoted in a fence',
+    '```',
+  ].join('\n');
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    const hits = AIDetector.analyzeText(text, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+    assert.equal(hits.length, 1, `${sourceMode}: prose dashes must still fire`);
+    assert.match(hits[0].text, /^2 em dashes/, `${sourceMode}: a separator inside a fence must not cancel a prose dash`);
+  }
+  const separator = [
+    '- **Force** (`--force`) — overwrite the existing file.',
+    '- **Quiet** `-q` — print nothing on success.',
+    'The flags combine, and the order does not matter.',
+  ].join('\n');
+  assert.equal(AIDetector.analyzeText(separator).issues.filter((i) => i.type === 'em-dash').length, 0,
+    'separator dashes after a code span stay carved out');
+});
+
+test('em-dash rate: a backtick line with a backtick in its info string is not a fence', () => {
+  // CommonMark 4.5: the info string of a backtick fence cannot contain a
+  // backtick, so this line is inline code, not an opener that never closes.
+  const text = [
+    '```npm install``` is the first step.',
+    '',
+    'The build took an hour — the cache was cold — and the tests failed — twice.',
+  ].join('\n');
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    const hits = AIDetector.analyzeText(text, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+    assert.equal(hits.length, 1, `${sourceMode}: prose dashes after the line must count`);
+    assert.match(hits[0].text, /^3 em dashes/, sourceMode);
+  }
+});
+
+test('a backtick line that is not a fence leaves the hashtag count after it visible', () => {
+  const text = [
+    '```npm install``` is the first step.',
+    '',
+    'We shipped the release this week.',
+    '',
+    '#AI #Crypto #Blockchain #DePIN #Mining #Web3 #Solana #Infrastructure #Innovation #Technology',
+  ].join('\n');
+  const types = new Set(AIDetector.analyzeText(text).issues.map((i) => i.type));
+  assert.ok(types.has('hashtag-stuff'), 'hashtags after the line must still count');
+});
+
+test('em-dash rate: escaped backticks do not open a code span', () => {
+  // CommonMark 6.1: \` is a literal backtick, so prose between two of them stays visible.
+  const intro = 'The build took an hour after the cache was cleared again.';
+  const escaped = `${intro} Use \\\` for a literal backtick — keep the prose visible — and another \\\` when needed.`;
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    const hits = AIDetector.analyzeText(escaped, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+    assert.equal(hits.length, 1, `${sourceMode}: dashes between escaped backticks are prose`);
+    assert.match(hits[0].text, /^2 em dashes/, sourceMode);
+  }
+  // must still fire the mask: an escaped run's remaining backticks open a span,
+  // and a backslash inside a span does not stop it closing.
+  const stillCode = `${intro} Run \\\`\`a — b\` and \`c — d \\\` for the sample.`;
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    const hits = AIDetector.analyzeText(stillCode, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+    assert.equal(hits.length, 0, `${sourceMode}: dashes inside real code spans must not count`);
+  }
+});
+
+test('em-dash rate checks the -- boundaries against the unmasked text', () => {
+  const count = (text) => AIDetector.analyzeText(text).issues.filter((i) => i.type === 'em-dash');
+  const intro = 'The firewall rules changed last week after the audit.';
+  assert.equal(count(`${intro} Ports \`8000\`--\`8080\` are open on the staging host.`).length, 0,
+    'a -- joined to code spans is a range, not a spaced dash');
+  const spaced = count(`${intro} Ports \`8000\` -- \`8080\` are open on the staging host.`);
+  assert.equal(spaced.length, 1, 'a spaced -- between code spans is prose');
+  assert.match(spaced[0].text, /^1 em dashes/);
+});
+
+test('em-dash rate: an unclosed fence masks to the end of the text', () => {
+  const prose = 'The build took an hour on the new runner — the cache was cold again.';
+  const text = `Run the setup step first.\n\n\`\`\`\nmake setup\n\n${prose}`;
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    const emDash = (t) => AIDetector.analyzeText(t, { sourceMode }).issues.filter((i) => i.type === 'em-dash');
+    assert.equal(emDash(prose).length, 1, `${sourceMode}: the prose alone fires`);
+    assert.equal(emDash(text).length, 0, `${sourceMode}: an unclosed fence runs to the end of the text`);
+  }
 });
 
 test('em-dash separator carve-out holds across U+2028/U+2029 line breaks and Unicode indents', () => {
@@ -1270,6 +1429,49 @@ test('"deeply" joins a tier2 cluster only in significance collocations', () => {
   const lone = AIDetector.analyzeText('The billing module is deeply integrated with the ledger, so invoice edits show up in both places.');
   const loneTypes = new Set(lone.issues.map((i) => i.type));
   assert.ok(!loneTypes.has('tier2'), 'lone "deeply integrated" must not fire tier2 by itself');
+});
+
+test('#547: evaluative adjectives cluster as Tier 2 but never fire alone', () => {
+  const tier2Words = (r) => r.issues.filter((i) => i.type === 'tier2').map((i) => i.text.toLowerCase());
+
+  // Two or more of dependable / clearer / practical / steady in one paragraph flag.
+  const clusters = [
+    ['The new release gives teams a dependable, practical way to ship. Deploys feel steady, and reviews get clearer from day one.', ['dependable', 'practical', 'steady', 'clearer']],
+    ['A practical plan matters here. It keeps the rollout steady and the handoffs dependable for every team.', ['practical', 'steady', 'dependable']],
+    // Two hits is the threshold: exactly one new word plus one existing entry.
+    ['The new dashboard is practical, and it helps us streamline the weekly review for every team.', ['practical', 'streamline']],
+  ];
+  for (const [text, expected] of clusters) {
+    const r = AIDetector.analyzeText(text);
+    assert.ok(!r.tooShort, `fixture must be scored: ${text}`);
+    assert.deepEqual(tier2Words(r).sort(), [...expected].sort(), `expected a tier2 cluster: ${text}`);
+  }
+
+  // One listed word used for a stated property, ordinary technical prose,
+  // and unlisted variants ("practically" meaning almost, bare "clear") stay clean.
+  const clean = [
+    'The fix is practical because it needs no schema change and no downtime.',
+    'Rainfall was steady at two millimeters an hour through the night.',
+    'The new font makes the axis labels clearer on small screens.',
+    'This section walks through a practical example of retrying a request with exponential backoff.',
+    'The old pump was dependable for eleven years before the seal finally failed.',
+    'The disk is practically full, and the logs are clear about which job wrote the files.',
+  ];
+  for (const text of clean) {
+    const r = AIDetector.analyzeText(text);
+    assert.ok(!r.tooShort, `fixture must be scored: ${text}`);
+    assert.deepEqual(tier2Words(r), [], `must not fire tier2: ${text}`);
+  }
+
+  // Exact forms only: each unlisted variant beside a known Tier 2 word stays
+  // below the threshold, so a variant that started counting would fail here.
+  const variants = ['practically', 'clear', 'clearly', 'steadier', 'steadily', 'dependably'];
+  for (const variant of variants) {
+    const text = `We harness the old scheduler, and the result is ${variant} what the team wanted last spring.`;
+    const r = AIDetector.analyzeText(text);
+    assert.ok(!r.tooShort, `fixture must be scored: ${text}`);
+    assert.deepEqual(tier2Words(r), [], `variant "${variant}" must not join a tier2 cluster`);
+  }
 });
 
 test('bullet-np-list does not fire on prose containing short verb-form bullets', () => {
@@ -3384,6 +3586,518 @@ test('negative-parallelism: a quoted frame belongs to the speaker', () => {
   assert.equal(npHits(text.replace(/"/g, '')).length, 1, 'precondition: unquoted frame fires');
 });
 
+// #505: the minimizer contrasts. A single minimizer passes; it flags only
+// next to another frame or when the text holds two or more (#520).
+const NP_TAIL = ' The team shipped it on Tuesday after a long review.';
+const NP_MINIMIZER_EXAMPLES = [
+  ['The redesign treats onboarding as a relationship rather than merely a checklist.', 'rather than merely'],
+  ['The tool is meant to guide decisions rather than simply report numbers.', 'rather than simply'],
+  ['The goal is to understand the system rather than simply patch it.', 'rather than simply'],
+  ['Call the customer rather than just sending another email.', 'rather than just'],
+  ['The problem is not simply a matter of funding for the program.', 'is not simply'],
+  ['It’s not simply a dashboard for the support team.', 'It’s not simply'],
+  ['These reports are not simply summaries for the board.', 'are not simply'],
+];
+
+test('negative-parallelism: one minimizer alone passes', () => {
+  for (const [sentence] of NP_MINIMIZER_EXAMPLES) {
+    assert.deepEqual(npHits(sentence + NP_TAIL), [], sentence);
+  }
+});
+
+test('negative-parallelism: two minimizers in one text both flag', () => {
+  for (const [sentence, frame] of NP_MINIMIZER_EXAMPLES) {
+    const second = 'Later, the team chose to rewrite it rather than merely patch the old module.';
+    const text = `${sentence}${NP_TAIL}\n\n${second}`;
+    const expected = frame === 'rather than merely' ? [frame] : [frame, 'rather than merely'];
+    assert.deepEqual(npHits(text).map((i) => i.text), expected, sentence);
+  }
+  // A repeated minimizer string counts twice: the repetition is the tic.
+  const repeated = 'We guide decisions rather than simply report numbers. We fix causes rather than simply patch symptoms.';
+  assert.deepEqual(npHits(repeated).map((i) => i.text), ['rather than simply']);
+});
+
+test('negative-parallelism: a minimizer next to a contrast frame flags with it', () => {
+  const paired = npHits("It isn't raining, it's snowing. We stayed in rather than just waiting at the stop.");
+  assert.deepEqual(paired.map((i) => i.text), ["isn't raining, it's", 'rather than just']);
+  const alone = npHits("It isn't raining, it's snowing. We stayed in rather than waiting at the stop.");
+  assert.deepEqual(alone, [], 'precondition: the plain correction alone stays clean');
+  const minimizerAlone = npHits('It snowed all day. We stayed in rather than just waiting at the stop.');
+  assert.deepEqual(minimizerAlone, [], 'precondition: the minimizer alone stays clean');
+  // Next to a reveal, which flags on its own, the minimizer flags too.
+  const withReveal = npHits("It isn't just raining, it's pouring. We stayed in rather than simply waiting.");
+  assert.deepEqual(withReveal.map((i) => i.text), ["isn't just raining, it's", 'rather than simply']);
+  // A blank line between them breaks the pair.
+  const apart = npHits("It isn't raining, it's snowing.\n\nWe stayed in rather than just waiting at the stop.");
+  assert.deepEqual(apart, []);
+});
+
+test('negative-parallelism: bare "rather than", "X, not Y" and correlatives stay clean', () => {
+  // Each is checked twice: alone, and beside two real minimizers, where a
+  // false match would raise the count and flag.
+  const minimizers = 'We guide decisions rather than simply report numbers. We fix causes rather than merely patch symptoms.';
+  for (const text of [
+    'Use a queue rather than polling, because polling misses events under load.',
+    'This is a mitigation, not a fix: the root cause is still open.',
+    'The test checks the parsed value rather than the raw string.',
+    // From the issue's Idea section: the bare "X, not Y" form is judgment-only.
+    'Treat onboarding as a relationship, not a checklist.',
+    // "not simply" outside a copula, and "just" or "simply" away from "rather than".
+    'Testing should be a habit and not simply a release step for the team.',
+    'I would rather wait than rush it, and simply asking for more time worked.',
+    'The fix was simply to restart the worker rather than the whole cluster.',
+    // "not simply X but / nor / rather / though Y" and "not simply X; Y" are correlatives.
+    'The servers were not simply slow, but unreachable for most of the hour.',
+    'The problem is not simply funding but staffing, according to the audit.',
+    'The delay is not simply a staffing gap, nor is it only a budget problem.',
+    'The rule is not simply strict, rather it is vague about who decides.',
+    'The bug is not simply a typo, though the typo made it easy to find.',
+    'The drift is not simply noise; the sensor reads high on cold mornings.',
+    // Abbreviations and a long clause before the "but" do not end the clause.
+    'The trade dispute is not simply about U.S. tariff schedules, but about how customs courts classify goods.',
+    'The motion is not simply about Sec. 230 immunity, but about whether the defendant induced the breach.',
+    'The statute is not simply a codification of the common-law duty of care as understood in nineteenth-century maritime courts, but a new remedy.',
+    // "simply" as a technical term.
+    'A torus is not simply connected, which is why the loop cannot shrink.',
+    'System F is not simply typed in the sense of the lambda calculus.',
+    'The beam is not simply supported at either end of the span.',
+    'That Lie algebra is not simply laced, so its Dynkin diagram has a double edge.',
+    'The action is not simply-transitive on pairs of points.',
+    'The group is not simply generated by its two reflections in this case.',
+    'The series is not simply convergent at the boundary of the disk.',
+    'The ruling is not simply about Brown v. Board, but about how later courts read it.',
+    'The claim is not simply a 42 U.S.C. 1983 action, but a contract dispute as well.',
+    'The view is not simply Prof. Hart\'s, but the one most of the faculty held.',
+    'The quote is not simply from p. 42, but repeated through the whole chapter.',
+    'The meeting is not simply at 10:30, but at a ratio of 2:1 rooms per team.',
+    'The plan is not simply cheaper, yet it still covers every site.',
+  ]) {
+    assert.deepEqual(npHits(text + NP_TAIL).map((i) => i.text), [], text);
+    assert.deepEqual(npHits(`${minimizers} ${text}`).map((i) => i.text), ['rather than simply', 'rather than merely'], `beside minimizers: ${text}`);
+  }
+});
+
+test('negative-parallelism: correlative and idiom guards survive a hard wrap (#520)', () => {
+  const minimizers = 'We guide decisions rather than simply report numbers. We fix causes rather than merely patch symptoms.';
+  for (const eol of ['\n', '\r\n', '\r']) {
+    const wrapped = `The luxuriously rich are not simply kept comfortably warm,${eol}but unnaturally hot, as I said before.`;
+    assert.deepEqual(npHits(`${minimizers} ${wrapped}`).map((i) => i.text), ['rather than simply', 'rather than merely'], JSON.stringify(eol));
+    const idiom = `A torus is not simply${eol}connected, which is why the loop cannot shrink.`;
+    assert.deepEqual(npHits(`${minimizers} ${idiom}`).map((i) => i.text), ['rather than simply', 'rather than merely'], `idiom ${JSON.stringify(eol)}`);
+  }
+  // Must still fire: a blank line ends the clause, so a "but" in the next
+  // paragraph does not excuse the minimizer.
+  const nextParagraph = `${minimizers} The roof is not simply old\n\nbut the budget can wait until spring.`;
+  assert.deepEqual(npHits(nextParagraph).map((i) => i.text), ['rather than simply', 'rather than merely', 'is not simply']);
+});
+
+test('negative-parallelism: a repeated frame does not hide a later pair (#520)', () => {
+  // Pairing runs on every match position before deduplication.
+  const text = [
+    'The goal is to understand the system rather than simply patch it after every incident.',
+    '',
+    'Second paragraph about completely unrelated maintenance work on the database cluster in Virginia.',
+    '',
+    'Third paragraph describing how backups rotate across cold storage buckets each Sunday night.',
+    '',
+    "It isn't raining, it's snowing. We stayed inside rather than simply waiting at the bus stop.",
+  ].join('\n');
+  assert.deepEqual(npHits(text).map((i) => i.text), ['rather than simply', "isn't raining, it's"]);
+  // Control: with one minimizer the late pair still flags.
+  const control = text.replace('rather than simply patch', 'instead of patching');
+  assert.deepEqual(npHits(control).map((i) => i.text), ["isn't raining, it's", 'rather than simply']);
+  // Identical contrasts still need a distinct partner.
+  assert.deepEqual(npHits("It isn't raining, it's snowing. It isn't raining, it's snowing."), []);
+});
+
+test('negative-parallelism: "just" with no X after it is a plain contrast frame (#532)', () => {
+  const snowing = "It isn't raining, it's snowing.";
+  // Lexical "just" ("fair") and the hyphenated compound used to be dropped as minimizers.
+  assert.deepEqual(
+    npHits(`This isn't just, it's a betrayal. ${snowing}`).map((i) => i.text),
+    ["isn't just, it's", "isn't raining, it's"]);
+  assert.deepEqual(
+    npHits(`This isn't just-in-time tutoring, it's a lifeline. ${snowing}`).map((i) => i.text),
+    ["isn't just-in-time tutoring, it's", "isn't raining, it's"]);
+  // Controls: a lone contrast still needs a partner, and "just" before an X is still a reveal.
+  assert.deepEqual(npHits("This isn't just, it's a betrayal." + NP_TAIL).map((i) => i.text), []);
+  assert.deepEqual(npHits("It isn't just raining, it's pouring." + NP_TAIL).map((i) => i.text), ["isn't just raining, it's"]);
+});
+
+test('negative-parallelism: a comment-only X is not a minimizer frame (#532)', () => {
+  const masked = 'It is not simply <!-- wording pending --> , it\'s a complete change.';
+  // Without the guard this paired with the unrelated contrast and flagged both.
+  assert.deepEqual(npHits(`${masked} It isn't raining, it's snowing.`).map((i) => i.text), []);
+  // Control: the same sentence with a real X is still a reveal.
+  assert.deepEqual(
+    npHits('It is not simply wording pending , it\'s a complete change.').map((i) => i.text),
+    ['is not simply wording pending , it\'s']);
+});
+
+test('negative-parallelism: highlights cover only the frames that passed the gate (#520)', () => {
+  const regionSentences = (text) => {
+    const r = AIDetector.analyzeText(text);
+    return r.highlight_sentence_for_ai.map((g) => text.slice(g.start, g.end).trim());
+  };
+  // Two minimizers fire. A later exempted "is not simply ... but" correlative,
+  // two sentences of clean filler away, must not be highlighted.
+  const text = [
+    'We guide decisions rather than simply report numbers for the board.',
+    'The problem is not simply a matter of funding for the municipal library system.',
+    'The committee met on Tuesday morning to review the roof repair estimates.',
+    'The contractor sent three bids, and the lowest one came in under budget.',
+    'The roof contract is not simply a cost issue, but a safety requirement under local code.',
+  ].join(' ');
+  const hits = npHits(text).map((i) => i.text);
+  assert.deepEqual(hits, ['rather than simply', 'is not simply'], 'precondition: two minimizers fire');
+  const regions = regionSentences(text);
+  assert.ok(regions.length >= 1, 'precondition: the firing sentences are highlighted');
+  assert.ok(regions.every((g) => !g.includes('roof contract')), `exempted correlative highlighted: ${JSON.stringify(regions)}`);
+  // A lone split-sentence frame later in the text is not highlighted either.
+  const split = [
+    'We guide decisions rather than simply report numbers for the board.',
+    "The delay isn't simply bad luck for the shipping schedule.",
+    'Unrelated sentence one about warehouses and pallet counts.',
+    'Unrelated sentence two about customs paperwork and dock cranes.',
+    "The rollout isn't simply fast. It's invisible to users.",
+  ].join(' ');
+  assert.equal(npHits(split).length, 2, 'precondition: two minimizers fire');
+  assert.ok(regionSentences(split).every((g) => !g.includes('rollout')), 'lone split frame highlighted');
+});
+
+test('negative-parallelism: the gate keeps true findings the guards used to drop (#520 round 2)', () => {
+  for (const [text, expected] of [
+    // "rather than" is not the correlative "rather".
+    ['The redesign is not simply cosmetic — it guides users rather than merely listing links.', ['is not simply', 'rather than merely']],
+    ['The problem is not simply a budget gap, so the team chose to rebuild rather than simply patch the module.', ['is not simply', 'rather than simply']],
+    ['The issue is not simply latency, and engineers fix root causes rather than just retrying failed jobs.', ['is not simply', 'rather than just']],
+    // Adverbial "rather" is not a correlative either.
+    ["It isn't raining, it's snowing. The problem is not simply the cold, we are rather late to start the drive.", ["isn't raining, it's", 'is not simply']],
+    // A sentence end before closing punctuation still ends the clause.
+    ['**The problem is not simply funding.** But the board never asked. We rebuild systems rather than merely patching them.', ['is not simply', 'rather than merely']],
+    ['(The problem is not simply funding.) But the board never asked. We rebuild systems rather than merely patching them.', ['is not simply', 'rather than merely']],
+    ['The problem is not simply funding.[1] But the board never asked. We rebuild systems rather than merely patching them.', ['is not simply', 'rather than merely']],
+    ["The problem is not simply funding.' But the board never asked. We rebuild systems rather than merely patching them.", ['is not simply', 'rather than merely']],
+    ["It isn't raining, it's snowing. (The problem is not simply weather.) But the forecast missed the freeze.", ["isn't raining, it's", 'is not simply']],
+    // A minimizer nested in a lone contrast frame still counts.
+    ["The problem isn't that teams rebuild rather than merely tweak the config, it's that the deadline moved.\n\nWe also fix root causes rather than simply patching symptoms.",
+      ["isn't that teams rebuild rather than merely tweak the config, it's", 'rather than merely', 'rather than simply']],
+  ]) {
+    assert.deepEqual(npHits(text).map((i) => i.text), expected, text);
+  }
+  // Must still exempt: a clause-leading "rather" is a correlative.
+  assert.deepEqual(npHits('The rule is not simply strict, rather it is vague. We fix causes rather than merely patch symptoms.').map((i) => i.text), []);
+});
+
+test('negative-parallelism: a real contrast in the minimizer form passes alone (#505)', () => {
+  // Philosophy and criticism use the form for a real contrast. One instance
+  // passes; a piece with two such contrasts still fires (disclosed residue).
+  const text = 'Popper attacks verificationism rather than merely refining it.';
+  assert.deepEqual(npHits(text + NP_TAIL), []);
+  const two = `${text} He rejects induction rather than simply restricting it.`;
+  assert.deepEqual(npHits(two).map((i) => i.text), ['rather than merely', 'rather than simply']);
+});
+
+test('negative-parallelism: a "not simply" inside a full frame is reported once', () => {
+  for (const [text, frame] of [
+    ["These dashboards aren't simply reports -- they're the operating plan.", "aren't simply reports -- they're"],
+    ['It’s not simply a cache: it’s the source of truth.', 'It’s not simply a cache: it’s'],
+  ]) {
+    assert.deepEqual(npHits(text + NP_TAIL).map((i) => i.text), [frame], text);
+  }
+  // The split-sentence form keeps its existing gate: alone it stays clean.
+  const split = "The rollout isn't simply fast. It's invisible to users.";
+  assert.deepEqual(npHits(split + NP_TAIL), []);
+  const pairedSplit = npHits(`${split} The cache isn't a store, it's a buffer.`);
+  assert.deepEqual(pairedSplit.map((i) => i.text), ["isn't simply fast. It's", "isn't a store, it's"]);
+});
+
+test('negative-parallelism: a quoted minimizer belongs to the speaker', () => {
+  const text = 'The vendor said, "We guide decisions rather than simply report numbers," and then "we fix causes rather than merely patch symptoms."';
+  assert.deepEqual(npHits(text), []);
+  assert.equal(npHits(text.replace(/"/g, '')).length, 2, 'precondition: unquoted minimizers fire');
+});
+
+// Human prose from the #520 adversarial review: technical, academic, legal,
+// philosophy and marketing written by people. None may produce a
+// negative-parallelism finding. The weight-0 types may flag; each expected
+// flag is listed and justified, and none moves the score.
+const HUMAN_520 = [
+  // technical
+  ['A torus is not simply connected because a loop around its central hole cannot be contracted to a point in the surface.', []],
+  ['System F is not simply typed; its universal quantification lets you write polymorphic functions over arbitrary types in the language.', []],
+  ['Because both ends are welded to the column flange, the girder is not simply supported and carries a negative bending moment at the joint.', []],
+  ['This nonlinear boundary-value equation is not simply solvable in closed form, so the solver runs Newton iteration at each step.', []],
+  ['The compiler emits a warning rather than simply aborting the build, so a deprecated flag never blocks a release.', []],
+  ['PostgreSQL tracks tuple visibility per transaction snapshot rather than merely locking the whole table for every write.', []],
+  // The frame matches; style-only, and the concrete difference follows.
+  ['Profiling showed the regression was less about CPU time and more about lock contention in the connection pool.', ['less-more-reframe']],
+  // The frame matches; style-only, and "movable pointers to commits" is the concrete difference.
+  ['Git branches work less like copied directories on disk and more like lightweight movable pointers to commits.', ['less-more-reframe']],
+  // "the security of" a concrete object still matches the closed list; weight 0.
+  ['You can rotate TLS certificates on a live load balancer without compromising the security of active client sessions.', ['tradeoff-free-promise']],
+  ['The scheduler retries the job rather than just failing it, and it logs each attempt with the exit code.', []],
+  // academic
+  ['The alternating group A5 is not simply transitive on ordered pairs of elements, though it acts transitively on single points.', []],
+  ['The discrepancy in radiocarbon dates is not simply measurement noise; reservoir effects in marine shells shift apparent ages by centuries.', []],
+  ['The trade dispute is not simply about U.S. tariff schedules, but about how customs courts classify partially assembled goods.', []],
+  // The frame matches; style-only, and the institution is then defined.
+  ['Weber characterized the modern state less as a voluntary contract and more as an institution that claims a monopoly on legitimate force.', ['less-more-reframe']],
+  ['The survey asked respondents to rank the options rather than merely tick the ones they had heard of.', []],
+  // legal
+  ['The motion is not simply about Sec. 230 immunity, but about whether the defendant affirmatively induced the contract breach.', []],
+  ['The statute is not simply a codification of the common-law duty of care as understood in nineteenth-century maritime courts, but a new remedy.', []],
+  ['Section 4 requires the trustee to invest prudently rather than merely holding estate cash in a non-interest account.', []],
+  // The frame matches; style-only. A legal characterization the skill keeps.
+  ['The court treated the notice covenant less as a condition precedent and more as an independent promise.', ['less-more-reframe']],
+  // "control of" a concrete account; weight 0, the skill keeps contract clauses.
+  ['Any amendment to the escrow agreement must preserve lender priority without compromising control of the pledged collateral accounts.', ['tradeoff-free-promise']],
+  // "the accuracy of" a record; weight 0, the skill keeps it as literal.
+  ['The agency may issue interim guidance without sacrificing the accuracy of the rulemaking record under review.', ['tradeoff-free-promise']],
+  // philosophy
+  ['For Aristotle, eudaimonia is not simply a pleasant mental state, nor can it be judged over the span of a single afternoon.', []],
+  ["Hume's argument is not simply skeptical about induction in the abstract, rather it asks whether custom alone supplies rational warrant.", []],
+  // The frame matches; style-only, a scholarly paraphrase of Rawls.
+  ['Rawls frames justice as fairness less as a metaphysical doctrine and more as a political conception for a plural society.', ['less-more-reframe']],
+  ['Popper attacks verificationism rather than merely refining it.', []],
+  ['Kant is not simply restating Hume, though he begins from the same problem about causation.', []],
+  // marketing written by people
+  ['Our onboarding pairs you with a staff engineer on day one rather than just sending you a link to the wiki.', []],
+  // The frame matches; style-only, and "what the team actually finished" is the concrete difference.
+  ['Our weekly check-in tool is less about tracking every billable minute and more about seeing what the team actually finished.', ['less-more-reframe']],
+  ['They cared less about the final score and more like true fans about whether the rookies got playing time.', []],
+  ['The bakery sells day-old loaves at half price rather than simply throwing them out at closing.', []],
+];
+
+test('#520: human technical, academic, legal, philosophy and marketing prose', () => {
+  const NEW = ['negative-parallelism', 'tradeoff-free-promise', 'less-more-reframe'];
+  for (const [text, expected] of HUMAN_520) {
+    const r = AIDetector.analyzeText(text);
+    assert.deepEqual(r.issues.filter((i) => NEW.includes(i.type)).map((i) => i.type), expected, text);
+    // The weight-0 flags do not move the score: the same text without the
+    // matched phrase scores the same.
+    for (const issue of r.issues.filter((i) => NEW.includes(i.type))) {
+      const control = AIDetector.analyzeText(text.replace(issue.text, 'with care for'));
+      assert.equal(r.score, control.score, `score moved: ${text}`);
+    }
+  }
+  // The copular samples together hold no minimizer, so they cannot reach the
+  // two-minimizer threshold as one document either.
+  const copular = HUMAN_520.map(([t]) => t).filter((t) => /not simply/.test(t)).join(' ');
+  assert.deepEqual(npHits(copular), []);
+});
+
+// #506: tradeoff-free promises.
+const tfpHits = (text, options) => AIDetector.analyzeText(text, options)
+  .issues.filter((i) => i.type === 'tradeoff-free-promise');
+
+test('tradeoff-free-promise: "without sacrificing / compromising" + an abstract quality flags', () => {
+  for (const [sentence, phrase] of [
+    ['Our platform lets you move fast without sacrificing reliability.', 'without sacrificing reliability'],
+    ['Automate your reporting without compromising accuracy.', 'without compromising accuracy'],
+    ['Teams can ship faster without sacrificing quality.', 'without sacrificing quality'],
+    ['It scales to millions of users without compromising security.', 'without compromising security'],
+    ['Scale up without compromising on the quality of your code.', 'without compromising on the quality'],
+    ['Grow your traffic without sacrificing performance as you scale.', 'without sacrificing performance'],
+    ['Add new regions without sacrificing speed or control.', 'without sacrificing speed'],
+    ['Admins delegate tasks without sacrificing control over production clusters.', 'without sacrificing control'],
+    ['The battery pack stays cool without compromising reliability during summer heatwaves.', 'without compromising reliability'],
+    ['Teams ship faster without compromising security through automated policy checks.', 'without compromising security'],
+  ]) {
+    assert.deepEqual(tfpHits(sentence + NP_TAIL).map((i) => i.text), [phrase], sentence);
+  }
+  assert.equal(AIDetector.TYPE_LABELS['tradeoff-free-promise'], 'Tradeoff-free promise');
+});
+
+test('tradeoff-free-promise: concrete objects, "losing" and "requiring" stay clean', () => {
+  for (const text of [
+    'Restart the service without losing data: the queue is persisted to disk first.',
+    'The migration runs without requiring downtime because it copies rows in batches.',
+    'The parties may share the report without compromising the confidentiality obligations in section 4.',
+    // A listed quality noun that modifies a concrete head is a concrete object.
+    'You can move out early without compromising the security deposit on the apartment.',
+    'Resize the window without sacrificing control panel space on smaller screens.',
+    // Unlisted qualities stay judgment calls.
+    'The ledger adds transparency without compromising privacy for account holders.',
+  ]) {
+    assert.deepEqual(tfpHits(text + NP_TAIL).map((i) => i.text), [], text);
+  }
+});
+
+test('tradeoff-free-promise: a hard-wrapped concrete head stays clean (#520)', () => {
+  for (const eol of ['\n', '\r\n', '\r']) {
+    for (const text of [
+      `You can move out early without compromising the security${eol}deposit on the apartment, given thirty days notice.`,
+      `Technicians can swap the backup battery without compromising the control${eol}panel wiring inside the main cabinet.`,
+    ]) {
+      assert.deepEqual(tfpHits(text).map((i) => i.text), [], JSON.stringify(text));
+    }
+  }
+  // Must still fire: a blank line ends the phrase, and a wrapped preposition is fine.
+  assert.equal(tfpHits('Ship faster without compromising security\n\nDeposits are handled by the billing team.').length, 1);
+  assert.equal(tfpHits('Ship faster without compromising security\nfor every customer on the plan.').length, 1);
+});
+
+test('tradeoff-free-promise: an edit, not authorship evidence', () => {
+  const text = 'Teams can ship faster without sacrificing quality, and the dashboard updates every hour for the whole group.';
+  const r = AIDetector.analyzeText(text);
+  assert.equal(tfpHits(text).length, 1, 'precondition: it fires');
+  const control = AIDetector.analyzeText(text.replace('without sacrificing quality', 'with the same review steps'));
+  assert.equal(r.score, control.score, 'the finding does not move the score');
+  assert.equal(r.document_classification, control.document_classification);
+  assert.deepEqual(r.highlight_sentence_for_ai, control.highlight_sentence_for_ai);
+});
+
+test('tradeoff-free-promise: a quoted promise belongs to the speaker', () => {
+  const text = 'The pitch deck promised "faster releases without sacrificing quality" on every slide we saw.';
+  assert.deepEqual(tfpHits(text), []);
+  assert.equal(tfpHits(text.replace(/"/g, '')).length, 1, 'precondition: unquoted promise fires');
+});
+
+// #542: trailing significance participle.
+const tspHits = (text, options) => AIDetector.analyzeText(text, options)
+  .issues.filter((i) => i.type === 'trailing-significance-participle');
+
+test('trailing-significance-participle: a participle tail glossing a fact flags', () => {
+  for (const [sentence, phrase] of [
+    ['The city opened a second rail line in 2019, highlighting its commitment to sustainable growth.', ', highlighting its commitment'],
+    ['The team rewrote the scheduler in Rust, underscoring the importance of reliability in modern infrastructure.', ', underscoring the importance'],
+    ['The firm moved its headquarters to Austin, reflecting the growing influence of the region\'s tech sector.', ', reflecting the growing influence'],
+    ['Medieval poets mention ornaments often, providing evidence of the social significance of adornment.', ', providing evidence of the social significance'],
+    // The word swap Tier 1A suggests ("showcasing" -> "showing") keeps the shape.
+    ['The festival drew 40,000 visitors, showing the region\'s enduring cultural appeal.', ', showing the region\'s enduring cultural appeal'],
+    ['The festival drew 40,000 visitors, showcasing the region\'s enduring cultural appeal.', ', showcasing the region\'s enduring cultural appeal'],
+  ]) {
+    assert.deepEqual(tspHits(sentence + NP_TAIL).map((i) => i.text), [phrase], sentence);
+  }
+  assert.equal(AIDetector.TYPE_LABELS['trailing-significance-participle'], 'Trailing significance participle');
+});
+
+test('trailing-significance-participle: concrete consequences, literal actions and narrative stay clean', () => {
+  for (const text of [
+    'The patch fixes the race, ensuring that two workers never claim the same job.',
+    'She left the room without a word, closing the door quietly behind her.',
+    'The script reads the log file, highlighting lines that contain the word error.',
+    'The parser walks the syntax tree, emitting one token for every node it visits.',
+    // Literal readings of a listed participle next to a listed noun.
+    'He left the club in May, reflecting on his role as captain for six seasons.',
+    'He retired in 1990, showing no interest in the role of coach after that.',
+    'The demo ran long, demonstrating how the role editor assigns permissions.',
+    // The listed noun modifies a concrete head: a named method, an identifier, a field.
+    'The chart compares both estimators, showing the importance sampling result alongside the baseline.',
+    'The export lists every user, showing the role identifier next to each account name.',
+    'The migration keeps old rows, showing the legacy field in a separate column for auditors.',
+    // No comma: a headline or a reduced relative clause, not a tacked-on tail.
+    'A new study highlighting the importance of sleep was published on Tuesday morning.',
+    // Clause punctuation between the participle and the noun ends the search.
+    'Sales rose four percent, showing growth. The influence of the board is limited by statute.',
+  ]) {
+    assert.deepEqual(tspHits(text + NP_TAIL).map((i) => i.text), [], text);
+  }
+});
+
+test('trailing-significance-participle: one line break counts as a space, a blank line does not', () => {
+  // A paragraph hard-wrapped right after the comma still matches.
+  assert.equal(tspHits('The city opened a second rail line in 2019,\nhighlighting its commitment to sustainable growth.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('The city opened a second rail line in 2019,\r\nhighlighting its commitment to sustainable growth.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('The city opened a second rail line in 2019, highlighting\nits commitment to sustainable growth.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('The city opened a second rail line in 2019, highlighting\n\nits commitment to sustainable growth.' + NP_TAIL).length, 0);
+  // A hard wrap inside the multiword participle "providing evidence of" also matches; a blank line does not.
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing\nevidence of the social significance of adornment.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing\r\nevidence of the social significance of adornment.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing evidence\nof the social significance of adornment.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing evidence\r\nof the social significance of adornment.' + NP_TAIL).length, 1);
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing\n\nevidence of the social significance of adornment.' + NP_TAIL).length, 0);
+  assert.equal(tspHits('Medieval poets mention ornaments often, providing evidence\n\nof the social significance of adornment.' + NP_TAIL).length, 0);
+});
+
+test('trailing-significance-participle: an edit, not authorship evidence', () => {
+  const text = 'The city opened a second rail line in 2019, highlighting its commitment to sustainable growth, and ridership doubled by 2022.';
+  const r = AIDetector.analyzeText(text);
+  assert.equal(tspHits(text).length, 1, 'precondition: it fires');
+  const control = AIDetector.analyzeText(text.replace(', highlighting its commitment to sustainable growth', ''));
+  assert.equal(r.score, control.score, 'the finding does not move the score');
+  assert.equal(r.document_classification, control.document_classification);
+});
+
+// #507: "less like X, more like Y" reframes.
+const lmrHits = (text, options) => AIDetector.analyzeText(text, options)
+  .issues.filter((i) => i.type === 'less-more-reframe');
+
+test('less-more-reframe: the joined frame flags', () => {
+  for (const [sentence, frame] of [
+    ['Onboarding now feels less like a checklist and more like a guided tour.', 'less like a checklist and more like'],
+    ['The release is less about features and more about trust.', 'less about features and more about'],
+    ['The new dashboard feels less like a report and more like a conversation.', 'less like a report and more like'],
+    ['Think of it less as a tool and more as a teammate.', 'less as a tool and more as'],
+    ['The launch was less about the price, but more about the timing.', 'less about the price, but more about'],
+  ]) {
+    assert.deepEqual(lmrHits(sentence + NP_TAIL).map((i) => i.text), [frame], sentence);
+  }
+  assert.equal(AIDetector.TYPE_LABELS['less-more-reframe'], '"Less like X, more like Y" reframe');
+});
+
+test('less-more-reframe: an incomplete frame and quoted speech stay clean', () => {
+  for (const text of [
+    'This skill makes your writing sound less like AI.',
+    '"It felt less like a meeting and more like an ambush," she said.',
+    'The new build uses less memory and more threads than the old one.',
+    // Mismatched prepositions are not the frame (#520).
+    'They cared less about the final score and more like true fans about whether the rookies got playing time.',
+    'It reads less like a manual and more as a set of notes for the next shift.',
+    // X longer than 40 characters is outside the frame by design.
+    'We should talk less about the small rise in clinic visits reported last spring and more about road deaths.',
+    // Clause punctuation inside X breaks the frame.
+    'It felt less like a plan. More like a guess, honestly, from the start.',
+  ]) {
+    assert.deepEqual(lmrHits(text + NP_TAIL).map((i) => i.text), [], text);
+  }
+});
+
+test('less-more-reframe: style guidance with no authorship weight (#520)', () => {
+  const text = 'Onboarding now feels less like a checklist and more like a guided tour for every new hire on the team.';
+  const r = AIDetector.analyzeText(text);
+  assert.equal(lmrHits(text).length, 1, 'precondition: it fires');
+  const control = AIDetector.analyzeText(text.replace('less like a checklist and more like', 'shaped like'));
+  assert.equal(r.score, control.score, 'the finding does not move the score');
+  assert.equal(r.document_classification, control.document_classification);
+  assert.deepEqual(r.highlight_sentence_for_ai, control.highlight_sentence_for_ai);
+});
+
+test('less-more-reframe: a real comparison with its concrete difference is disclosed residue (#507)', () => {
+  // The skill keeps this by judgment; the detector accepts the false positive.
+  const text = 'After the reorg, the job became less like teaching and more like crowd control: forty students, one room, no aide.';
+  assert.deepEqual(lmrHits(text).map((i) => i.text), ['less like teaching and more like']);
+});
+
+test('#505-#507: the new frames stay linear on adversarial input', () => {
+  const ordinary = 'one two three four five six seven eight nine ten';
+  const attacks = [
+    ['repeated "less like" prefix', (n) => `${ordinary} ${'less like '.repeat(n)}`, 1000],
+    ['"less like" before a space run', (n) => `${ordinary} less like a${' '.repeat(n)}and more like x`, 20000],
+    ['repeated "rather than"', (n) => `${ordinary} ${'rather than '.repeat(n)}`, 1000],
+    ['repeated "is not simply"', (n) => `${ordinary} ${'it is not simply '.repeat(n)}`, 500],
+    ['"is not simply" before abbreviations and wraps', (n) => `${ordinary} ${'it is not simply U.S. Sec.\nx '.repeat(n)}`, 400],
+    ['"rather than" before a space run', (n) => `${ordinary} rather than${' '.repeat(n)}just x`, 20000],
+    ['repeated "less as X but"', (n) => `${ordinary} ${'less as a tool but '.repeat(n)}`, 400],
+    ['repeated "without sacrificing"', (n) => `${ordinary} ${'without sacrificing '.repeat(n)}`, 1000],
+    ['"without compromising" before a space run', (n) => `${ordinary} without compromising quality${' '.repeat(n)}panel`, 20000],
+    ['"is not" before a space run', (n) => `${ordinary} it is not${' '.repeat(n)}x`, 1000],
+    ['"is not just" before a space run', (n) => `${ordinary} it is not just${' '.repeat(n)}x`, 1000],
+  ];
+  for (const [name, build, base] of attacks) {
+    const { small, large } = timeScaling(build, base);
+    assert.ok(large < small * 8, `${name}: 4x input took ${(large / small).toFixed(1)}x time (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`);
+  }
+});
+
+test('#521: a long masked comment before X keeps the frame', () => {
+  const comment = `<!-- ${'editor note '.repeat(10)}-->`;
+  const text = `It isn't just ${comment} a tool, it's a platform. The team shipped it on Tuesday after a long review.`;
+  const hits = npHits(text, { sourceMode: 'rendered-markdown' });
+  assert.deepEqual(hits.map((i) => i.text.replace(/\s+/g, ' ')), ["isn't just a tool, it's"]);
+});
+
 const SPECIMEN = "In today's ever-evolving landscape, we delve into the intricate tapestry of innovation. It's not just a tool, it's a paradigm.";
 const IGNORE_START = '<!-- avoid-ai-writing:ignore-start -->';
 const IGNORE_END = '<!-- avoid-ai-writing:ignore-end -->';
@@ -3568,7 +4282,7 @@ test('ignore markers: a long line mixing code spans and <code> stays linear', ()
   // Round-5 review: rebuilding the backtick table after each <code> element
   // made this shape quadratic (116 KB took about 2 s).
   const build = (k) => `${IGNORE_START}\nThe team met on Tuesday.\n${IGNORE_END}\n${'`x` <code>y</code> '.repeat(k)}`;
-  const { small, large } = timeScaling(build, 1500);
+  const { small, large } = timeScaling(build, 1500, undefined, 6);
   assert.ok(large < small * 6, `4x input took ${(large / small).toFixed(1)}x time (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`);
   const big = build(Math.ceil(116000 / '`x` <code>y</code> '.length));
   assert.ok(big.length >= 116000);
@@ -3982,23 +4696,12 @@ test('#235: sentence spans match the former regex scan on every boundary shape',
 });
 
 test('#260: punctuation-prefix analysis scales without rescanning each suffix', () => {
-  const timeFor = (n, ending) => {
-    const text = '.!?'.repeat(n) + ' We must delve into it and then keep going for a good while longer' + ending;
-    let best = Infinity;
-    for (let run = 0; run < 3; run += 1) {
-      const start = performance.now();
-      AIDetector.analyzeText(text, { sourceMode: 'plain' });
-      best = Math.min(best, performance.now() - start);
-    }
-    return best;
-  };
   for (const ending of ['', '.']) {
     // Cover both the trailing-fragment fallback and a later terminator. The
     // sizes keep the small run well above timer noise: at 3000 prefixes it
     // measured 6 ms on a CI runner and the ratio read 8x on a linear scan.
-    timeFor(100, ending);
-    const small = Math.max(timeFor(20000, ending), 20);
-    const large = timeFor(80000, ending);
+    const build = (n) => '.!?'.repeat(n) + ' We must delve into it and then keep going for a good while longer' + ending;
+    const { small, large } = timeScaling(build, 20000, { sourceMode: 'plain' });
     assert.ok(large < small * 8,
       `punctuation prefix (${JSON.stringify(ending)}): 4x input took ${(large / small).toFixed(1)}x time (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`);
   }
@@ -4006,19 +4709,7 @@ test('#260: punctuation-prefix analysis scales without rescanning each suffix', 
 
 test('#235: analysis time grows linearly on whitespace-heavy input', () => {
   // Ratio, not budget: a linear scan takes about 4x longer on 4x the input;
-  // the quadratic regexes this replaces took about 16x. The floor keeps
-  // timer noise on a fast machine from turning a few milliseconds into a
-  // meaningless ratio.
-  const timeFor = (build) => {
-    let best = Infinity;
-    for (let run = 0; run < 3; run += 1) {
-      const text = build();
-      const started = performance.now();
-      AIDetector.analyzeText(text, { sourceMode: text.startsWith('<!--') ? 'rendered-markdown' : 'plain' });
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
-  };
+  // the quadratic regexes this replaces took about 16x.
   const cases = [
     ['trailing whitespace, no terminator', (n) => `${' '.repeat(n)}one two three four five six seven eight nine ten`],
     ['blank-line run before prose', (n) => `${'\n'.repeat(n)}Interesting part: it still works. Another sentence follows here.`],
@@ -4026,8 +4717,8 @@ test('#235: analysis time grows linearly on whitespace-heavy input', () => {
     ['masked HTML comments before a terminated sentence', (n) => `${'<!-- x -->\n'.repeat(n / 10)}one two three four five six seven eight nine ten. Then more.`],
   ];
   for (const [name, build] of cases) {
-    const small = Math.max(timeFor(() => build(40000)), 15);
-    const large = timeFor(() => build(160000));
+    const sourceMode = build(10).startsWith('<!--') ? 'rendered-markdown' : 'plain';
+    const { small, large } = timeScaling(build, 40000, { sourceMode });
     assert.ok(
       large < small * 8,
       `${name}: 4x input took ${(large / small).toFixed(1)}x longer (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`,
@@ -4304,6 +4995,154 @@ test('formatting: four bold spans fire, three ordinary emphases stay clean', () 
   assert.deepEqual(issues.map(i => i.text), ['4 bold phrases']);
   assert.equal(AIDetector.analyzeText(clauses.slice(0, 3).join(' ')).issues
     .filter(i => i.type === 'formatting').length, 0);
+});
+
+// #351: the 91-word glossary from the site audit (six `**Term:** gloss`
+// entries under a heading). #438 took it out of the uniformity sample; its
+// lead terms also leave the bold-overuse count.
+const GLOSSARY_351 = [
+  '**Embedding:** A list of numbers that stands for a piece of text in a search index.',
+  '**Token:** The unit a model reads, usually a word piece of three or four letters.',
+  '**Context window:** The number of tokens the model can see at one time during a call.',
+  '**Temperature:** A setting that controls how much randomness goes into the next token.',
+  '**Latency:** The time between sending a request and getting the first byte of the reply.',
+  '**Throughput:** The number of requests the server can finish in one second under load.',
+];
+const boldFindings = (text, opts) => AIDetector.analyzeText(text, opts).issues
+  .filter((i) => i.type === 'formatting' && /bold phrases$/.test(i.text))
+  .map((i) => i.text);
+
+test('#351: glossary lead terms do not count toward bold overuse', () => {
+  const variants = {
+    'colon inside bold': GLOSSARY_351.join('\n'),
+    'bulleted, colon after bold': GLOSSARY_351.map((d) => '- ' + d.replace(':**', '**:')).join('\n'),
+    'numbered, em dash': GLOSSARY_351.map((d, i) => `${i + 1}. ` + d.replace(':**', '** —')).join('\n'),
+  };
+  for (const [name, body] of Object.entries(variants)) {
+    const text = '## Glossary\n\n' + body;
+    for (const sourceMode of ['plain', 'rendered-markdown']) {
+      assert.deepEqual(boldFindings(text, { sourceMode }), [], `${name} (${sourceMode})`);
+      if (name === 'colon inside bold') {
+        assert.equal(AIDetector.analyzeText(text, { sourceMode }).issues.length, 0, `the 91-word glossary is clean (${sourceMode})`);
+      }
+    }
+  }
+});
+
+test('#351: bold outside the glossary leads still counts', () => {
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    // Scattered bold in prose.
+    const scattered = [
+      'We moved the **database** to the new host on Friday.',
+      'The **cache** warmed up within an hour, and the **queue** drained by noon.',
+      'Nobody noticed the **outage** window, which was the **point**.',
+    ].join(' ');
+    assert.deepEqual(boldFindings(scattered, { sourceMode }), ['5 bold phrases'], `scattered (${sourceMode})`);
+    // Prose bold beside a glossary: the four prose spans count, the six leads do not.
+    const prose = 'The team kept the **old** names, wrote **short** glosses, and checked **every** term against the **code**.';
+    assert.deepEqual(boldFindings(prose + '\n\n' + GLOSSARY_351.join('\n'), { sourceMode }), ['4 bold phrases'], `prose before (${sourceMode})`);
+    assert.deepEqual(boldFindings(GLOSSARY_351.join('\n') + '\n\n' + prose, { sourceMode }), ['4 bold phrases'], `prose after (${sourceMode})`);
+    // CRLF line ends are read as LF, so the same glossary is exempt.
+    assert.deepEqual(boldFindings(['## Glossary', '', ...GLOSSARY_351, '', prose].join('\r\n'), { sourceMode }),
+      ['4 bold phrases'], `CRLF (${sourceMode})`);
+    // Exactly three entries are enough; the one prose span stays under the
+    // threshold only while all three leads are exempt.
+    assert.deepEqual(boldFindings(GLOSSARY_351.slice(0, 3).join('\n') + '\n\nRead the **log** first.', { sourceMode }), [],
+      `three entries (${sourceMode})`);
+    // Bold inside a gloss refuses the block, so every span counts, leads too.
+    const glossBold = [...GLOSSARY_351];
+    glossBold[1] = '**Token:** The **unit** a model reads, usually a word piece of three or four letters.';
+    assert.deepEqual(boldFindings(prose + '\n\n' + glossBold.join('\n'), { sourceMode }), ['11 bold phrases'], `gloss bold (${sourceMode})`);
+    // Terms that differ only in case are distinct (SI prefixes).
+    const si = ['**m:** milli, one thousandth.', '**M:** mega, one million.', '**k:** kilo, one thousand.', '**G:** giga, one billion.'];
+    assert.deepEqual(boldFindings(si.join('\n') + '\n\nRead the **log** first.', { sourceMode }), [], `case-distinct terms (${sourceMode})`);
+  }
+});
+
+// Inputs the exemption must refuse. For each, the bold finding has to be
+// what the detector reported before #351, as pinned by the snapshot. They cover the shapes review found
+// across rounds 2 to 10: labels without a gloss, Setext headings and rules,
+// list and lazy continuation lines, tabs, fences, HTML, CR line ends,
+// repeated labels and unbalanced bold.
+const PARA = 'The worker drains the queue and writes the result to disk.';
+const UNIFORM = Array(4).fill('The worker reads every queued message before it writes the result to disk.').join(' ');
+const ONE_BOLD = 'Read the **log** first.';
+const G3 = GLOSSARY_351.slice(0, 3);
+const L3 = G3.map((d) => '- ' + d);
+const REFUSED_351 = {
+  'bare labels': ['**Before:**', PARA, '**During:**', PARA, '**After:**', PARA, ONE_BOLD].join('\n\n'),
+  'separator-only labels': ['**Alpha**:', PARA, '- **Beta** —', PARA, '**Gamma**:', PARA, ONE_BOLD].join('\n\n'),
+  'Setext label': ['**Before:**\n-------', PARA, '**During:**\n-------', PARA, '**After:**\n-------', PARA, ONE_BOLD].join('\n\n'),
+  'Setext label with prose under it': ['**Before:**\n-------\n' + PARA, '**During:**\n-------\n' + PARA, '**After:**\n-------\n' + PARA, ONE_BOLD].join('\n\n'),
+  'Setext label with text': ['**Before:** Deployment\n=======\n' + PARA, '**During:** Rollout\n=======\n' + PARA, '**After:** Cleanup\n=======\n' + PARA, ONE_BOLD].join('\n\n'),
+  'four labels over one underline': '**Before:** Deployment\n**During:** Rollout\n**After:** Cleanup\n**Later:** Review\n---\n\n' + PARA,
+  'four-column --- continuation': `**Alpha:**\n    ---\nA queue stores jobs.\n${G3.slice(1).join('\n')}\n\n${UNIFORM} ${ONE_BOLD}`,
+  'lazy === under a list item': `- **Alpha:**\n===\nA queue stores jobs.\n${L3.slice(1).join('\n')}\n\n${UNIFORM} ${ONE_BOLD}`,
+  'tab underline under a list item': L3.join('\n') + '\n\t---\n\n' + ONE_BOLD,
+  'unindented --- after a list glossary': L3.join('\n') + '\n---\n\n' + ONE_BOLD,
+  'list Setext with a continuation line (round 10)': `- **Alpha:** A heading\n  **Part:** The subtitle\n  ---\n\n${G3.slice(1).join('\n')}\n\n${ONE_BOLD}`,
+  'label, ___, then prose (round 10)': `**Alpha:**\n___\nThe worker drains the queue.\n${G3.slice(1).join('\n')}\n\n${ONE_BOLD}`,
+  'tab-indented backticks above a glossary (round 10)': '\t```\n\n' + G3.join('\n') + '\n\n' + UNIFORM + ' ' + ONE_BOLD,
+  'tab-indented backticks inside a fence (round 10)': '```\n\t```\n' + G3.join('\n') + '\n**inside** the fence\n```\n',
+  'tab-indented backticks above prose bold': '\t```\n\nRead the **log**, the **queue**, the **cache** and the **disk** first.',
+  'five repeated Note labels': Array(5).fill('**Note:** ' + PARA).join('\n'),
+  'glossary and repeated labels in one block': G3.join('\n') + '\n' + Array(4).fill('**Note:** ' + PARA).join('\n'),
+  'two terms and a prose line': [G3[0], G3[1], 'Read the **log** and the **queue** first.'].join('\n'),
+  'a fenced example in the document': G3.join('\n') + '\n\n```markdown\n**Token:** A quoted example.\n```\n\nRead the **log** and the **queue** first.',
+  'a lone ** inside a fence': '```text\nexponent: 2 ** 8\n```\n\n' + GLOSSARY_351.join('\n') + '\n\n' + ONE_BOLD,
+  'a paragraph line right before the glossary': PARA + '\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'a rule right after the glossary': G3.join('\n') + '\n---\n\n' + ONE_BOLD,
+  'an HTML block around the glossary': '<pre>\n\n' + G3.join('\n') + '\n\n</pre>\n\n' + ONE_BOLD,
+  'an HTML comment boundary': '<!-- note -->\n\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'CR line ends': ['## Glossary', '', ...G3, '', ONE_BOLD].join('\r'),
+  'U+2028 line ends': ['## Glossary', '', ...G3, '', ONE_BOLD].join(' '),
+  'tab-indented entries': G3.map((d) => '\t' + d).join('\n') + '\n\n' + ONE_BOLD,
+  'an odd ** in a gloss': [G3[0], G3[1] + ' 2 ** 8', G3[2]].join('\n') + '\n\n' + ONE_BOLD,
+  'list and plain lines mixed': [L3[0], G3[1], L3[2]].join('\n') + '\n\n' + ONE_BOLD,
+  'a blockquote line right before the glossary': '> quoted\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'an ignore region elsewhere': '<!-- avoid-ai-writing:ignore-start -->\nSpecimen **text**.\n<!-- avoid-ai-writing:ignore-end -->\n\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'a code span that starts in one gloss': [G3[0], G3[1] + ' see `code', '**Context window:** end` of it.'].join('\n') + '\n\n' + ONE_BOLD,
+  'a backslash before bold in a gloss': [G3[0], G3[1] + ' a \\**b** c', G3[2]].join('\n') + '\n\n' + ONE_BOLD,
+  'glosses of separator characters only': '**Alpha:** ---\n**Beta:** ---\n**Gamma:** ---\n\n' + ONE_BOLD,
+  'a trailing unpaired ** after the glossary': ONE_BOLD + '\n\n' + G3.join('\n') + ' **',
+  'a stray ** in earlier prose': 'Use 2 ** 8 for the block size.\n\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'a heading line directly above the glossary': '## Glossary\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'a whitespace line with a tab inside the block': [...G3, ' \t', ...GLOSSARY_351.slice(3)].join('\n') + '\n\n' + ONE_BOLD,
+  'bold that pairs across a gloss (round 13)': ['**A:** Read the **small *printed* label** before loading the case.', '**B:** Holds queued jobs until a worker is free.', '**C:** Records the time when the worker finishes.', '**D:** Names the host that runs the job.', '**E:** Counts the retries left for the job.'].join('\n'),
+  'NEL inside a gloss (round 13)': [G3[0] + '\u0085This is a continuation line.', ...G3.slice(1), GLOSSARY_351[3]].join('\n'),
+  'a vertical tab inside a gloss': [G3[0] + '\u000bThis is a continuation line.', ...G3.slice(1), GLOSSARY_351[3]].join('\n'),
+  'a form feed inside a gloss': [G3[0] + '\u000cThis is a continuation line.', ...G3.slice(1), GLOSSARY_351[3]].join('\n'),
+  'a backslash inside a quoted span in a gloss (round 11)': '**Alpha:** Saves the "path\\name" before the worker starts.\n**Beta:** Holds queued jobs until a worker is free.\n**Gamma:** Records the time when the worker finishes.\n\n' + ONE_BOLD,
+  'a gloss that is entirely a quotation (round 11)': '**Alpha:** "The name stored on disk."\n**Beta:** Holds queued jobs until a worker is free.\n**Gamma:** Records the time when the worker finishes.\n\n' + ONE_BOLD,
+  'a zero-width character in a gloss': [G3[0], G3[1].replace('model', 'mo\u200bdel'), G3[2]].join('\n') + '\n\n' + ONE_BOLD,
+  'a no-break space before a blockquote marker (round 12)': '\u00a0> quoted\n\n' + G3.join('\n') + '\n\n' + ONE_BOLD,
+  'a removed zero-width space with CRLF kept (round 12)': G3.join('\n') + '\n\n' + ONE_BOLD + '\u200b\r\n',
+  'a wrapped entry': [G3[0], G3[1], 'and its second line', G3[2]].join('\n') + '\n\n' + ONE_BOLD,
+};
+
+test('#351: refused inputs give the same bold count as the plain count', () => {
+  // Plain mode does not mask bold, so here the plain count is the number of
+  // "**...**" spans in the input. Fixtures with HTML comments are left to the
+  // snapshot test below, since comment masking changes the text.
+  for (const [name, text] of Object.entries(REFUSED_351)) {
+    if (text.includes('<!--')) continue;
+    const spans = (text.match(/\*\*[^*]+\*\*/g) || []).length;
+    assert.deepEqual(boldFindings(text), spans > 3 ? [`${spans} bold phrases`] : [], name);
+  }
+});
+
+// The same fixtures against their committed snapshot, whole verdict and
+// every finding, in both source modes (#351). The fixed bold-count test
+// above skips the HTML-comment and ignore-region fixtures; this pins them.
+test('#351: refused inputs match their snapshot', () => {
+  const mismatches = [];
+  for (const [name, text] of Object.entries(REFUSED_351)) {
+    for (const sourceMode of ['plain', 'rendered-markdown']) {
+      const key = checkSnapshot('351', name, sourceMode, AIDetector.analyzeText(text, { sourceMode }));
+      if (key) mismatches.push(key);
+    }
+  }
+  assert.deepEqual(mismatches, [], SNAPSHOT_HINT);
 });
 
 test('confidence-calibration: three raw matches fire, two stay clean', () => {
@@ -4590,6 +5429,1501 @@ test('#212: template-phrase stays clean on concrete adjectives before step', () 
   }
 });
 
+// ── #122: destination-aware hard-wrap detection ─────────────────────────
+// The scan is opt-in: every must-not-fire case below is asserted WITH the
+// option armed (that is the adversarial direction), and every positive is
+// paired with the same text at option-unset, which must stay silent.
+
+/** Greedy fixed-column wrap, LF only — an editor at a ruler. */
+function wrapAt(text, width) {
+  const lines = [];
+  let cur = '';
+  for (const word of text.split(/\s+/)) {
+    if (cur === '') cur = word;
+    else if (cur.length + 1 + word.length <= width) cur += ` ${word}`;
+    else { lines.push(cur); cur = word; }
+  }
+  if (cur) lines.push(cur);
+  return lines.join('\n');
+}
+
+/** One prose line of exactly `width` code points, mid-clause per `ending`. */
+function mkLine(width, ending = ',', startCase = 'lower') {
+  const body = 'word word word ';
+  const pad = width - ending.length - body.length;
+  assert.ok(pad > 0, 'mkLine width too small');
+  const line = body + 'x'.repeat(pad) + ending;
+  return startCase === 'upper' ? `Word${line.slice(4)}` : line;
+}
+
+const hwHits = (r) => r.issues.filter((i) => i.type === 'hard-wrap-artifact');
+
+const HW_PROSE =
+  'The release pipeline now caches dependencies across every runner, so a cold build finishes in under four minutes on the smallest instance size. We measured the change over two weeks of merged pull requests and saw no regression in flaky-test rates, which was the risk we cared about most when we approved the rollout. The team will keep the cache warm by scheduling a nightly priming job that walks the lockfile and pre-fetches every pinned artifact before the first developer pushes a commit. Once that job has run for a full month we will decide whether the savings justify keeping the larger runner pool in production.';
+
+const HW_OPTION = { destination: 'literal-newlines' };
+const HW_FILLER = 'A whole sentence that stays unwrapped and supplies fixture words.';
+
+test('#122: hard-wrap-artifact fires on mid-clause runs when destination is armed', () => {
+  const positives = [
+    ['66-column editorial wrap', wrapAt(HW_PROSE, 66)],
+    ['78-column editorial wrap', wrapAt(HW_PROSE, 78)],
+    ['90-column editorial wrap', wrapAt(HW_PROSE, 90)],
+    // One line of the run ends mid-phrase, where a column wrap actually
+    // lands. A run whose every line ends in clause punctuation is the
+    // excluded clause-per-line shape (#570) and is covered below.
+    ['clause-punctuation line ends', [HW_FILLER, '', mkLine(70), mkLine(70, ''), mkLine(70)].join('\n')],
+    // No clause punctuation anywhere, so each line qualifies only via the
+    // next-line-starts-lowercase leg: lines 1-3 qualify, the last line has no
+    // successor to inspect and does not, so four lines make the run of three.
+    ['lowercase continuation (no clause punctuation)', [HW_FILLER, '', mkLine(70, ''), mkLine(70, ''), mkLine(70, ''), mkLine(70, '')].join('\n')],
+    ['band edge: exactly 60 columns', [mkLine(60, ''), mkLine(60), mkLine(60)].join('\n')],
+    ['band edge: exactly 90 columns', [mkLine(90, ''), mkLine(90), mkLine(90)].join('\n')],
+  ];
+  for (const [name, text] of positives) {
+    const hits = hwHits(AIDetector.analyzeText(text, HW_OPTION));
+    assert.ok(hits.length >= 1, `${name}: expected a hard-wrap-artifact hit, got none`);
+    assert.equal(hwHits(AIDetector.analyzeText(text)).length, 0,
+      `${name}: same text with destination unset must stay silent`);
+    for (const hit of hits) {
+      assert.equal(hit.severity, 'low');
+      assert.equal(AIDetector.SEVERITY_LABELS[hit.severity], 'P3');
+      assert.match(hit.text, /^\d+ consecutive prose lines hard-wrapped at 60–90 columns$/);
+      assert.ok(hit.text.length < 200, 'issue text stays under 200 chars');
+    }
+  }
+});
+
+test('#122: one issue per run, not per line', () => {
+  // Two separate runs of distinct length each report their finding. Each run
+  // opens with a line that ends mid-phrase (#570: an all-clause-ended run is
+  // an intentional block and stays silent).
+  const twoRuns = [mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70), '', mkLine(70, ''), mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(twoRuns, HW_OPTION)).length, 2,
+    'a four-line run and a three-line run each report exactly once');
+  const oneRun = [mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(oneRun, HW_OPTION)).length, 1,
+    'a five-line run is one issue, not five');
+});
+
+test('#122: run minimum is three consecutive lines', () => {
+  const twoLines = [HW_FILLER, '', mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(twoLines, HW_OPTION)).length, 0,
+    'two qualifying lines must not fire');
+  const threeLines = [HW_FILLER, '', mkLine(70, ''), mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(threeLines, HW_OPTION)).length, 1,
+    'three qualifying lines must fire');
+});
+
+test('#122: terminal punctuation and width band break the run', () => {
+  // Contract confirmed in the Stage 2 decision round: a terminal-ended
+  // prose line flushes the run. The neutral alternative (sentence end
+  // neither counts nor breaks) measured Δ0 across all 756 corpus documents
+  // and was rejected — no recall to gain, this fixture to churn.
+  const exclBreak = [mkLine(70), 'a'.repeat(69) + '!', mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(exclBreak, HW_OPTION)).length, 0,
+    'an exclamation mark ends a line, so the run splits below the minimum');
+  const paragraphBlank = [mkLine(70), mkLine(70), '', mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(paragraphBlank, HW_OPTION)).length, 0,
+    'a blank line breaks the run');
+  for (const width of [45, 59]) {
+    const shortLines = [mkLine(width), mkLine(width), mkLine(width)].join('\n');
+    assert.equal(hwHits(AIDetector.analyzeText(shortLines, HW_OPTION)).length, 0,
+      `lines of ${width} columns are below the 60-column band`);
+  }
+  const wideLines = [mkLine(91), mkLine(91), mkLine(91)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(wideLines, HW_OPTION)).length, 0,
+    'lines of 91 columns are above the 90-column band');
+  const capitalizedContinuation = [mkLine(70, ''), mkLine(70, ',', 'upper'), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(capitalizedContinuation, HW_OPTION)).length, 1,
+    'an unpunctuated prose line before a capitalized continuation is mid-clause when the run has lowercase continuation (#574)');
+});
+
+test('#570: clause-per-line blocks stay silent while ordinary wrapped prose still fires', () => {
+  // Long-line verse: every line ends at a clause boundary, and the run's
+  // continuation lines start lowercase, so no casing guard can see it.
+  const verse = [
+    'When evening settles on the harbour wall and gulls turn home across the bay,',
+    'when lamps are lit along the quay and nets are hung to dry beside the door,',
+    'when the last boat rounds the point with its catch and its tired crew,',
+    'then the town breathes out, and every window holds a small and steady flame.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(verse, HW_OPTION)).length, 0,
+    'long-line verse must not be reported as a wrapped paragraph');
+  // A comma-ended postal address block: the same line-per-clause shape with
+  // capitalized line starts.
+  const address = [
+    'Office of the Registrar, Department of Graduate Admissions and Student Records,',
+    'Room 214, Second Floor, North Administration Building, University Campus West,',
+    '1200 Old College Road, Post Office Box 4410, Riverside Station, Springfield,',
+    'Hampden County, Massachusetts 01109, United States of America',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(address, HW_OPTION)).length, 0,
+    'a comma-ended address block must not be reported');
+  // The synthetic form of the same shape: a run whose every line ends in
+  // clause punctuation, whatever the text says.
+  const allClauseEnded = [mkLine(70), mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(allClauseEnded, HW_OPTION)).length, 0,
+    'three clause-punctuation line ends with no mid-phrase line are excluded (#570)');
+  // Controls: ordinary wrapped prose still fires, and so does a run that
+  // carries clause punctuation on some lines but lands one line mid-phrase,
+  // which is where a column wrap actually breaks.
+  assert.ok(hwHits(AIDetector.analyzeText(wrapAt(HW_PROSE, 78), HW_OPTION)).length >= 1,
+    'ordinary wrapped prose must still fire');
+  const mixedEnds = [mkLine(70), mkLine(70, ''), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(mixedEnds, HW_OPTION)).length, 1,
+    'a clause-ended run with one mid-phrase line still fires');
+  // Destination alone arms the exclusion's silence too.
+  assert.equal(hwHits(AIDetector.analyzeText(verse)).length, 0, 'verse with destination unset stays silent');
+});
+
+test('#122: gate — unset and unknown destinations stay silent', () => {
+  // Stage 2: destination alone arms the scan. The old rendered-markdown and
+  // CRLF silence assertions moved to the positives above — both now fire —
+  // so what remains gated is an option that is absent or not exactly
+  // 'literal-newlines'.
+  const wrapped = wrapAt(HW_PROSE, 78);
+  assert.equal(hwHits(AIDetector.analyzeText(wrapped)).length, 0, 'option unset');
+  assert.equal(hwHits(AIDetector.analyzeText(wrapped, { destination: 'markdown' })).length, 0,
+    'unknown destination value');
+  assert.equal(hwHits(AIDetector.analyzeText(wrapped, { destination: '' })).length, 0,
+    'empty destination value');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(wrapped, { ...HW_OPTION, sourceMode: 'rendered-markdonw' })).length, 1,
+    'an unknown source mode falls back to plain and still fires when armed',
+  );
+});
+
+test('#122: destination stats mirror the sourceMode stats pattern', () => {
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const armed = AIDetector.analyzeText(wrapped, HW_OPTION);
+  assert.equal(armed.stats.destination, 'literal-newlines');
+  assert.equal(armed.stats.destinationFallback, undefined);
+  const unset = AIDetector.analyzeText(wrapped);
+  assert.equal(unset.stats.destination, null);
+  assert.equal(unset.stats.destinationFallback, undefined);
+  const invalid = AIDetector.analyzeText(wrapped, { destination: 'html' });
+  assert.equal(invalid.stats.destination, null);
+  assert.equal(invalid.stats.destinationFallback, 'html');
+  assert.equal(hwHits(invalid).length, 0, 'an invalid destination must not arm the scan');
+  // The option lands on the early-return paths too, so every stats object
+  // reports the same keys (see #234).
+  assert.equal(AIDetector.analyzeText('', HW_OPTION).stats.destination, 'literal-newlines');
+  assert.equal(AIDetector.analyzeText('Too short for scoring.', HW_OPTION).stats.destination, 'literal-newlines');
+  assert.equal(AIDetector.analyzeText('word '.repeat(10001), HW_OPTION).stats.destination, 'literal-newlines');
+});
+
+test('#122: structural, coded, and quoted material never fires', () => {
+  const wrapped = wrapAt(HW_PROSE, 72);
+  const quoted = wrapped.split('\n').map((l) => `> ${l}`).join('\n');
+  const listed = [`- ${wrapped.split('\n')[0]}`, ...wrapped.split('\n').slice(1).map((l) => `  ${l}`)].join('\n');
+  const inlined = wrapped.split('\n').map((l) => `\`${l}\``).join('\n');
+  const noFire = [
+    ['fenced code', ['```', wrapped, '```'].join('\n')],
+    ['inline code per line', inlined],
+    ['blockquote', quoted],
+    ['list with continuations', listed],
+    ['headings', [mkLine(70), mkLine(70), mkLine(70)].map((l) => `## ${l}`).join('\n')],
+    ['table rows', [mkLine(68), mkLine(68), mkLine(68)].map((l) => `| ${l} |`).join('\n')],
+    ['thematic breaks', Array.from({ length: 3 }, () => '-'.repeat(70)).join('\n')],
+    ['indented lines', [mkLine(68), mkLine(68), mkLine(68)].map((l) => `  ${l}`).join('\n')],
+    ['trailing-two-space hard breaks', [mkLine(70), mkLine(70), mkLine(70)].map((l) => `${l}  `).join('\n')],
+    ['backslash hard breaks', [mkLine(69), mkLine(69), mkLine(69)].map((l) => `${l}\\`).join('\n')],
+    ['ignore region', ['<!-- avoid-ai-writing:ignore-start -->', wrapped, '<!-- avoid-ai-writing:ignore-end -->'].join('\n')],
+    ['poetry / short lines', Array.from({ length: 4 }, () => mkLine(45)).join('\n')],
+    ['wide editorial wrap', wrapAt(HW_PROSE, 95)],
+  ];
+  for (const [name, text] of noFire) {
+    assert.equal(hwHits(AIDetector.analyzeText(text, HW_OPTION)).length, 0,
+      `${name}: false positive with destination armed`);
+  }
+});
+
+test('#122: hard-wrap-artifact does not change authorship outputs', () => {
+  // Same shape as the #351 smart-punct contract: the style finding may appear,
+  // but score, label, probabilities, highlight, and every other issue must be
+  // byte-identical to the option-unset control.
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const control = AIDetector.analyzeText(wrapped);
+  const result = AIDetector.analyzeText(wrapped, HW_OPTION);
+  assert.ok(hwHits(result).length >= 1, 'fixture must exercise the finding');
+  assert.deepEqual(
+    result.issues.filter((i) => i.type !== 'hard-wrap-artifact'),
+    control.issues,
+    'other findings must stay active'
+  );
+  for (const field of ['score', 'label', 'document_classification', 'confidence_category']) {
+    assert.equal(result[field], control[field], `destination option changed ${field}`);
+  }
+  assert.deepEqual(result.class_probabilities, control.class_probabilities);
+  assert.deepEqual(result.highlight_sentence_for_ai, control.highlight_sentence_for_ai);
+});
+
+// ── #122 Stage 1→2: maintainer-review fixtures ──────────────────────
+// Written from the maintainer's Stage 1 coverage list. The two tests
+// formerly marked EXPECT-RED (rendered-markdown source, CRLF input) are now
+// green against the Stage 2 scan, and the Stage 2 decision round settled
+// both open questions: front matter and HTML blocks are excluded in every
+// source mode (scan-local), and terminal punctuation keeps resetting the
+// run — the neutral alternative was measured across all 756 corpus
+// documents (Δ0 fires, no recall lost or gained) and rejected. Corpus
+// evidence behind each fixture is reported alongside the Stage 1
+// measurement (scripts/hard-wrap-measure.js); fixtures stay synthetic so
+// no fetched text enters the repository.
+
+test('#122: destination arms the scan in rendered-markdown source mode', () => {
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const armed = hwHits(AIDetector.analyzeText(wrapped, { ...HW_OPTION, sourceMode: 'rendered-markdown' }));
+  assert.ok(armed.length >= 1,
+    'destination-aware scan must run in rendered-markdown source too');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(wrapped, { sourceMode: 'rendered-markdown' })).length, 0,
+    'destination unset must stay silent in rendered-markdown',
+  );
+});
+
+test('#122: CRLF input fires with the same runs as the LF twin', () => {
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const lfTexts = hwHits(AIDetector.analyzeText(wrapped, HW_OPTION)).map((h) => h.text);
+  assert.ok(lfTexts.length >= 1, 'fixture precondition: the LF twin must fire');
+  const crlfTexts = hwHits(AIDetector.analyzeText(wrapped.replace(/\n/g, '\r\n'), HW_OPTION)).map((h) => h.text);
+  assert.deepEqual(crlfTexts, lfTexts,
+    'CRLF must count as a single line break and report the same runs as the LF twin');
+});
+
+test('#122: CRLF issues keep source offsets and LF/CRLF outputs stay identical', () => {
+  // Offsets: issue indices already point into the un-normalized source — the
+  // CRLF prefix below is 4 bytes longer than its LF twin (4 line breaks, one
+  // CR each), and transition.index follows those bytes rather than a
+  // normalized copy. This holds today; Stage 2 must not regress it.
+  const prose = 'Moreover, the editor checked the original document before changing the published account for the morning edition.';
+  const prefixLF = '---\ntitle: A fairly long title line that goes on and on for a while here\n---\n\n';
+  const prefixCR = prefixLF.replace(/\n/g, '\r\n');
+  const trLF = AIDetector.analyzeText(prefixLF + prose, HW_OPTION).issues.find((i) => i.type === 'transition');
+  const trCR = AIDetector.analyzeText(prefixCR + prose, HW_OPTION).issues.find((i) => i.type === 'transition');
+  assert.ok(trLF && trCR, 'fixture precondition: both twins must produce a transition issue');
+  assert.equal(trLF.index, prefixLF.length, 'LF index points at the prose');
+  assert.equal(trCR.index, prefixCR.length, 'CRLF index points at the prose in the CRLF source');
+
+  // Parity: with the hard-wrap finding removed, LF and CRLF twins of the
+  // same document are byte-identical — one CR per break changes nothing else.
+  const strip = (r) => JSON.stringify({
+    issues: r.issues.filter((i) => i.type !== 'hard-wrap-artifact'),
+    score: r.score,
+    label: r.label,
+    document_classification: r.document_classification,
+    confidence_category: r.confidence_category,
+    class_probabilities: r.class_probabilities,
+    highlight_sentence_for_ai: r.highlight_sentence_for_ai,
+    unmapped: r.stats.unmappedHighlights,
+    words: r.stats.wordCount,
+  });
+  const wrapped = wrapAt(HW_PROSE, 78);
+  assert.equal(
+    strip(AIDetector.analyzeText(wrapped, HW_OPTION)),
+    strip(AIDetector.analyzeText(wrapped.replace(/\n/g, '\r\n'), HW_OPTION)),
+    'non-issue outputs must be identical between the LF and CRLF twins',
+  );
+});
+
+test('#122: a short final line does not disqualify the preceding run', () => {
+  // A hard-wrapped paragraph normally ends ragged: the last line falls below
+  // the 60-column band. The three wrapped lines before it still count.
+  const ragged = [mkLine(70, ''), mkLine(70), mkLine(70), 'short tail here'].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(ragged, HW_OPTION)).length, 1,
+    'three wrapped lines then a ragged short close still fires');
+  const two = [mkLine(70), mkLine(70), 'short tail here'].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(two, HW_OPTION)).length, 0,
+    'two wrapped lines plus a short close stays below the run minimum');
+});
+
+test('#122: mid-line sentence endings inside a paragraph do not break the run', () => {
+  // Sentences that end WITHIN a line are ordinary wrapped prose — the
+  // paragraph is one block, and the mid-clause lines around them still form
+  // the run.
+  const lines = [
+    'The release pipeline now caches dependencies across every runner, so a cold build',
+    'finishes in under four minutes. We measured the change over two weeks of merged pulls',
+    'and saw no regression in flaky-test rates. The team will keep the cache warm nightly,',
+    'walking the lockfile before the first developer pushes a commit each morning.',
+  ];
+  assert.ok(hwHits(AIDetector.analyzeText(lines.join('\n'), HW_OPTION)).length >= 1,
+    'a paragraph with mid-line sentence endings must still fire');
+});
+
+// ── Exclusion shapes (#122) ──────────────────────────────────────────
+// The four narrow exclusions from the Stage 1 review, each adversarially
+// constructed: it fires unless the exclusion is actually in force (corpus
+// evidence: scripts/hard-wrap-measure.js).
+const stage1FrontMatter = [
+  '---',
+  'title: A fairly long title line that goes on and on and on for a while here',
+  'description: Another longish metadata line that spans quite a few columns wide',
+  'author: Someone With A Long Handle That Occupies Most Of This Metadata Line',
+  'keywords: drafting, notes, review, measurements, destination, hard-wrap',
+  '---',
+].join('\n');
+
+const stage1HtmlBlock = [
+  '<div class="note">',
+  'Some paragraph content inside an HTML block that is wrapped at eighty columns',
+  'and it keeps going across another line to reach the wrapping column used here,',
+  'then a third wrapped line keeps the mid-clause break visible in the raw source,',
+  '</div>',
+].join('\n');
+
+const stage1UrlLines = [
+  'Thanks for the detailed review of this patch series, see links:',
+  '',
+  'https://github.com/owner/repository-name/pull/12345#discussion_r12345678901234567890',
+  'https://github.com/owner/repository-name/issues/9876543210#issuecomment-123456789012',
+  'https://github.com/owner/repository-name/actions/runs/1234567890/job/09876543210987654',
+  'https://github.com/owner/repository-name/discussions/1234#discussion-98765432109876543210',
+].join('\n');
+
+const stage1Signature = [
+  'Best regards,',
+  'Alice Example-Albertstein, Senior Staff Engineer of Platform Reliability Engineering,',
+  'You can reach me any weekday at alice.example-albertstein@example-company-name.com',
+  'for questions about the runner cache or the rollout schedule from last week.',
+].join('\n');
+
+const stage1SentenceEndings = [
+  'The release pipeline now caches dependencies across every runner, so a cold build',
+  'finishes in under four minutes. We measured the change over two weeks of merged pulls',
+  'and saw no regression in flaky-test rates. The team will keep the cache warm nightly,',
+  'walking the lockfile before the first developer pushes a commit each morning.',
+].join('\n');
+
+// Must-preserve with the option armed, in plain source. Every exclusion
+// here is computed inside the armed scan and is mode-independent; the
+// rendered-markdown twins of the two shape exclusions are asserted in the
+// dedicated test below.
+const stage1MustPreserve = [
+  ['URL-only lines', stage1UrlLines],
+  ['signature block', stage1Signature],
+  ['ignore region', ['<!-- avoid-ai-writing:ignore-start -->', wrapAt(HW_PROSE, 72), '<!-- avoid-ai-writing:ignore-end -->'].join('\n')],
+  ['headings', Array.from({ length: 3 }, (_, i) => `## ${mkLine(66)} ${i}`).join('\n')],
+  ['list continuations', [`- ${mkLine(66)}`, `  ${mkLine(68)}`, `  ${mkLine(68)}`].join('\n')],
+  ['poetry / intentional line breaks', ['The fog comes', 'on little cat feet.', 'It sits looking', 'over harbor and city'].join('\n')],
+  ['one sentence per line', Array.from({ length: 4 }, () => 'The release ran cleanly after the cache primed itself overnight.').join('\n')],
+  // Stage 2 decision: excluded in every source mode (both were EXPECT-RED
+  // in Stage 1, then held pending maintainer confirmation).
+  ['front matter', stage1FrontMatter],
+  ['HTML block', stage1HtmlBlock],
+];
+
+for (const [shape, text] of stage1MustPreserve) {
+  test(`#122: shape exclusion preserves non-wrapping — ${shape}`, () => {
+    assert.equal(hwHits(AIDetector.analyzeText(text, HW_OPTION)).length, 0,
+      `${shape}: false positive with destination armed`);
+  });
+}
+
+test('#122: front matter and HTML blocks are excluded in every source mode', () => {
+  // Stage 2 maintainer decision: both shape exclusions run in plain and
+  // rendered-markdown alike. In rendered source the pipeline's
+  // maskRenderedMarkdown blanks front matter and the scan's tag-pair rule
+  // skips raw HTML; in plain source the scan applies both rules itself,
+  // computed from its own lines so no other check's masking changes. Both
+  // shapes also sit in the must-preserve loop above (plain), and the two
+  // former plain-mode firing fixtures were retired with the confirmation.
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    for (const [shape, text] of [['front matter', stage1FrontMatter], ['HTML block', stage1HtmlBlock]]) {
+      assert.equal(
+        hwHits(AIDetector.analyzeText(text, { ...HW_OPTION, sourceMode })).length, 0,
+        `${shape}: excluded in ${sourceMode} source`,
+      );
+    }
+    // Fail open: an unclosed block tag must not swallow the document — the
+    // interior scans normally and still fires.
+    const unclosed = [
+      '<div class="note">',
+      'Some paragraph content inside an HTML block that is wrapped at eighty columns',
+      'and it keeps going across another line to reach the wrapping column used here,',
+      'then a third wrapped line keeps the mid-clause break visible in the raw source,',
+      'and a fourth line finishes the wrapped block before any closing tag arrives now,',
+      'because the author never closed the element in the source document at all here',
+    ].join('\n');
+    assert.ok(
+      hwHits(AIDetector.analyzeText(unclosed, { ...HW_OPTION, sourceMode })).length >= 1,
+      `an unclosed HTML block fails open to scanning in ${sourceMode}`,
+    );
+    // Prose after the closing tag is outside the block and still fires.
+    const afterBlock = [stage1HtmlBlock, '', stage1SentenceEndings].join('\n');
+    assert.ok(
+      hwHits(AIDetector.analyzeText(afterBlock, { ...HW_OPTION, sourceMode })).length >= 1,
+      `prose after an HTML block still fires in ${sourceMode}`,
+    );
+  }
+});
+
+test('#122: exclusion boundaries — each leg is required', () => {
+  const wrapped = wrapAt(HW_PROSE, 72);
+  // Prose before a sign-off still fires: the exclusion is terminal only.
+  assert.ok(
+    hwHits(AIDetector.analyzeText([wrapped, '', stage1Signature].join('\n'), HW_OPTION)).length >= 1,
+    'prose before a sign-off block still fires',
+  );
+  // A paragraph that merely opens with a sign-off phrase but carries no
+  // contact address inside eight lines is ordinary prose.
+  const noContact = [
+    'Thanks again for the detailed review of the patch series from all of us here,',
+    'the cache priming job now walks the lockfile before any developer pushes a commit',
+    'and the nightly schedule keeps every pinned artifact warm for the smallest runner pool,',
+    'so a cold build finishes in under four minutes on the instance size we picked today.',
+  ].join('\n');
+  assert.ok(
+    hwHits(AIDetector.analyzeText(noContact, HW_OPTION)).length >= 1,
+    'a sign-off opener without a contact line does not exclude the paragraph',
+  );
+  // A URL inside a sentence leaves the line prose: only whole-line URIs
+  // are structural.
+  const urlInSentence = [
+    'The patch review moved to the thread at https://github.com/owner/repo/pull/12345',
+    'where the maintainer answered every question about the cache invalidation logic,',
+    'and the follow-up commits landed after the discussion settled on Tuesday morning,',
+    'with the final rebase happening before the release window closed for the week.',
+  ].join('\n');
+  assert.ok(
+    hwHits(AIDetector.analyzeText(urlInSentence, HW_OPTION)).length >= 1,
+    'a URL inside a sentence does not make the line structural',
+  );
+  // Front matter, leg by leg: a pair of `---` rules around ordinary prose
+  // is not front matter (the YAML-key leg), and a `---` that never closes
+  // is not front matter (the closing-delimiter leg) — both must scan.
+  const rulesAroundProse = [
+    '---',
+    'The release pipeline now caches dependencies across every runner, so a cold build',
+    'finishes in under four minutes across the smallest instance size we picked today,',
+    'and the measured change over two weeks showed no regression in flaky-test rates,',
+    'which was the risk we cared about most when approving the rollout last week now',
+    '---',
+  ].join('\n');
+  assert.ok(
+    hwHits(AIDetector.analyzeText(rulesAroundProse, HW_OPTION)).length >= 1,
+    'a pair of thematic breaks around prose is not front matter and still scans',
+  );
+  const unclosedFrontMatter = [
+    '---',
+    'title: A fairly long title line that goes on and on and on for a while here',
+    'description: Another longish metadata line that spans quite a few columns wide',
+    'author: Someone With A Long Handle That Occupies Most Of This Metadata Line',
+    'The release pipeline now caches dependencies across every runner, so a cold build',
+    'finishes in under four minutes across the smallest instance size we picked today,',
+    'and the measured change over two weeks showed no regression in flaky-test rates,',
+    'which was the risk we cared about most when approving the rollout last week now',
+  ].join('\n');
+  assert.ok(
+    hwHits(AIDetector.analyzeText(unclosedFrontMatter, HW_OPTION)).length >= 1,
+    'front matter without a closing delimiter fails open to scanning',
+  );
+});
+
+test('#122: score weight is zero and length gate requires three lines', () => {
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const armed = AIDetector.analyzeText(wrapped, HW_OPTION);
+  const control = AIDetector.analyzeText(wrapped);
+  const hit = hwHits(armed)[0];
+  assert.ok(hit, 'fixture precondition: the finding must exist');
+  assert.equal(hit.severity, 'low');
+  assert.equal(AIDetector.SEVERITY_LABELS[hit.severity], 'P3');
+  assert.equal(armed.score, control.score, 'style-only finding must not move the score');
+  assert.equal(armed.document_classification, control.document_classification);
+  assert.deepEqual(armed.highlight_sentence_for_ai, control.highlight_sentence_for_ai,
+    'the finding is never a highlight');
+  assert.ok(hit.suggestion && hit.suggestion.includes('Style-only'),
+    'the issue text must say it is not evidence of AI authorship');
+  // Gate order: below the ten-word minimum the scan never runs, armed or not.
+  const tiny = Array(3).fill('counterrevolutionarinesses counterrevolutionarinesses counterrevolutionarinesses,').join('\n');
+  const short = AIDetector.analyzeText(tiny, HW_OPTION);
+  assert.ok(short.tooShort, 'fixture precondition: three long words are nine words');
+  assert.equal(hwHits(short).length, 0, 'the length gate outranks the hard-wrap scan');
+});
+
+test('#122: destination stats reach every return path for rendered-markdown and CRLF inputs', () => {
+  // Every `stats:` literal in patterns.js must echo destination the same way
+  // it echoes sourceMode (#234 class): five paths — empty, too-short,
+  // too-long, unsegmented-script, full scan — each under the option sets the
+  // Stage 1 review called out.
+  const optionSets = [
+    ['rendered-markdown armed', { destination: 'literal-newlines', sourceMode: 'rendered-markdown' }],
+    ['plain + CRLF armed', { destination: 'literal-newlines' }],
+    ['rendered-markdown + CRLF armed', { destination: 'literal-newlines', sourceMode: 'rendered-markdown' }],
+  ];
+  const paths = [
+    ['empty', '', 'tooShort'],
+    ['whitespace only', ' \n  ', 'tooShort'],
+    ['too short', 'Too short for scoring.', 'tooShort'],
+    ['too long', 'word '.repeat(10001), 'tooLong'],
+    ['unsegmented script', '你好世界'.repeat(40), 'unsupportedScript'],
+    ['full scan (CRLF body)', wrapAt(HW_PROSE, 78).replace(/\n/g, '\r\n'), null],
+  ];
+  for (const [optName, opts] of optionSets) {
+    for (const [pathName, text, flag] of paths) {
+      const label = `${optName} / ${pathName}`;
+      const result = AIDetector.analyzeText(text, opts);
+      assert.equal(result.stats.destination, 'literal-newlines', `${label}: stats.destination`);
+      assert.equal(result.stats.destinationFallback, undefined, `${label}: stats.destinationFallback`);
+      assert.equal(result.stats.sourceMode, opts.sourceMode || 'plain', `${label}: stats.sourceMode`);
+      assert.equal(result.stats.sourceModeFallback, undefined, `${label}: stats.sourceModeFallback`);
+      if (flag) assert.equal(result[flag], true, `${label}: expected the ${flag} return path`);
+      else assert.ok(!result.tooShort && !result.tooLong && !result.unsupportedScript, `${label}: expected the full-scan path`);
+    }
+  }
+  // The two fallbacks are independent: an invalid destination must not
+  // disturb sourceMode reporting, and a typo'd source mode must not
+  // disarm a valid destination.
+  const badDestination = AIDetector.analyzeText(wrapAt(HW_PROSE, 78), {
+    destination: 'html',
+    sourceMode: 'rendered-markdown',
+  });
+  assert.equal(badDestination.stats.destination, null);
+  assert.equal(badDestination.stats.destinationFallback, 'html');
+  assert.equal(badDestination.stats.sourceMode, 'rendered-markdown');
+  assert.equal(badDestination.stats.sourceModeFallback, undefined);
+  assert.equal(hwHits(badDestination).length, 0, 'an invalid destination must not arm the scan');
+  const typoSourceMode = AIDetector.analyzeText(wrapAt(HW_PROSE, 78), {
+    destination: 'literal-newlines',
+    sourceMode: 'rendered-markdonw',
+  });
+  assert.equal(typoSourceMode.stats.sourceMode, 'plain');
+  assert.equal(typoSourceMode.stats.sourceModeFallback, 'rendered-markdonw');
+  assert.equal(typoSourceMode.stats.destination, 'literal-newlines');
+  // Twins expose identical stats key sets: no path may forget a field when
+  // the line endings or the source mode change.
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const lf = AIDetector.analyzeText(wrapped, HW_OPTION);
+  const crlf = AIDetector.analyzeText(wrapped.replace(/\n/g, '\r\n'), HW_OPTION);
+  assert.deepEqual(Object.keys(crlf.stats).sort(), Object.keys(lf.stats).sort(), 'LF vs CRLF stats keys');
+  const rendered = AIDetector.analyzeText(wrapped, { ...HW_OPTION, sourceMode: 'rendered-markdown' });
+  assert.deepEqual(Object.keys(rendered.stats).sort(), Object.keys(lf.stats).sort(), 'plain vs rendered stats keys');
+});
+
+test('#122: non-issue outputs are identical with destination enabled vs disabled', () => {
+  // The option may add the style finding and echo itself in stats.destination
+  // (asserted elsewhere); everything else — issues, score, label,
+  // classification, probabilities, highlights, counts — must be byte-identical
+  // for every shape, including the ones where the finding fires.
+  const strip = (r) => JSON.stringify({
+    issues: r.issues.filter((i) => i.type !== 'hard-wrap-artifact'),
+    score: r.score,
+    label: r.label,
+    document_classification: r.document_classification,
+    confidence_category: r.confidence_category,
+    class_probabilities: r.class_probabilities,
+    highlight_sentence_for_ai: r.highlight_sentence_for_ai,
+    unmapped: r.stats.unmappedHighlights,
+    words: r.stats.wordCount,
+  });
+  const wrapped = wrapAt(HW_PROSE, 78);
+  const docs = {
+    'editorial wrap (fires)': wrapped,
+    'CRLF wrap': wrapped.replace(/\n/g, '\r\n'),
+    'front matter': stage1FrontMatter,
+    'HTML block': stage1HtmlBlock,
+    'URL-only lines': stage1UrlLines,
+    'signature block': stage1Signature,
+    'sentence endings (fires)': stage1SentenceEndings,
+    'poetry': stage1MustPreserve[5][1],
+    'one sentence per line': stage1MustPreserve[6][1],
+    'short final line (fires)': [mkLine(70), mkLine(70), mkLine(70), 'short tail here'].join('\n'),
+  };
+  for (const [name, text] of Object.entries(docs)) {
+    assert.equal(strip(AIDetector.analyzeText(text, HW_OPTION)), strip(AIDetector.analyzeText(text)),
+      `${name}: destination option changed a non-issue output`);
+  }
+});
+
+test('#122: URI-only lines exclude link lists with linear ReDoS-safe parsing', () => {
+  // Single valid URIs
+  const schemes = [
+    'https://example.com/path?query=1#frag',
+    'http://example.com/path',
+    'mailto:dev@example.com',
+    'www.example.com/subpage',
+    'HTTPS://EXAMPLE.COM/UPPERCASE',
+  ];
+  for (const uri of schemes) {
+    const hits = hwHits(AIDetector.analyzeText([HW_FILLER, '', uri].join('\n'), HW_OPTION));
+    assert.equal(hits.length, 0, `single valid URI ${uri} must not fire`);
+  }
+
+  // Multiple valid URIs on a line separated by spaces or tabs
+  const multi = '   https://example.com/1   mailto:user@domain.org \t www.example.org/3   ';
+  assert.equal(hwHits(AIDetector.analyzeText([HW_FILLER, '', multi].join('\n'), HW_OPTION)).length, 0);
+
+  // URI embedded in ordinary prose is NOT a URI-only line; wrapped prose containing a URL still fires
+  const wrappedWithUri = [
+    'The patch documentation was published on the developer portal at https://example.com',
+    'and the follow-up commits landed cleanly across every packaging runner overnight,',
+    'with the full verification pipeline finishing in under five minutes on Tuesday morning,',
+    'so that no developer encountered broken dependencies during the staging deployment.',
+  ].join('\n');
+  assert.ok(hwHits(AIDetector.analyzeText(wrappedWithUri, HW_OPTION)).length >= 1,
+    'prose containing a URI is not a URI-only line and must fire');
+
+  // Invalid or malformed tokens make the line non-URI-only
+  const mixedLine = 'https://example.com not-a-valid-uri-token';
+  const threeLinesWithMixed = [mkLine(70), mkLine(70), mixedLine].join('\n');
+  // mixedLine is not excluded as URI-only (it is treated as non-structural content)
+
+  // Adversarial repeated URI prefixes followed by invalid suffix must finish quickly without ReDoS
+  const adversarialPrefix = Array.from({ length: 50 }, () => 'https://a').join(' ') + ' !';
+  const adversarialDoc = [HW_FILLER, '', adversarialPrefix].join('\n');
+  const start = Date.now();
+  const res = AIDetector.analyzeText(adversarialDoc, HW_OPTION);
+  const elapsed = Date.now() - start;
+  assert.equal(hwHits(res).length, 0);
+  assert.ok(elapsed < 2000, `adversarial URI scan took ${elapsed}ms, expected < 2000ms`);
+});
+
+test('#122: distinct equal-length runs preserve separate findings with accurate source locations', () => {
+  const p1 = [mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70)].join('\n');
+  const p2 = [mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70)].join('\n');
+
+  for (const [name, sep] of [['LF', '\n'], ['CRLF', '\r\n'], ['lone CR', '\r']]) {
+    const text = [p1.split('\n').join(sep), '', p2.split('\n').join(sep)].join(sep);
+    const result = AIDetector.analyzeText(text, HW_OPTION);
+    const hits = hwHits(result);
+
+    assert.equal(hits.length, 2, `${name}: two equal-length paragraphs must both be reported`);
+    assert.equal(hits[0].text, '4 consecutive prose lines hard-wrapped at 60–90 columns');
+    assert.equal(hits[1].text, '4 consecutive prose lines hard-wrapped at 60–90 columns');
+
+    assert.ok(Number.isInteger(hits[0].index), `${name}: first hit must have integer index`);
+    assert.ok(Number.isInteger(hits[1].index), `${name}: second hit must have integer index`);
+    assert.notEqual(hits[0].index, hits[1].index, `${name}: indices must be distinct`);
+
+    // Verify source slices at indices reproduce line starts
+    assert.equal(text.slice(hits[0].index, hits[0].index + 4), 'word', `${name}: hit 0 points to start of p1`);
+    assert.equal(text.slice(hits[1].index, hits[1].index + 4), 'word', `${name}: hit 1 points to start of p2`);
+  }
+
+  // Non-hard-wrap deduplication: two identical findings in the same document remain deduplicated
+  const repeatedIssuesDoc = [
+    'We delve into the multifaceted aspects of this ecosystem.',
+    'Later in the document, we delve into the multifaceted aspects again.',
+  ].join('\n');
+  const resRepeated = AIDetector.analyzeText(repeatedIssuesDoc);
+  const delveHits = resRepeated.issues.filter((i) => i.type === 'tier1' && i.text === 'delve');
+  assert.equal(delveHits.length, 1, 'standard issue dedup by type:text is unchanged');
+});
+
+test('#122: blockquote boundaries prevent bridging separate prose runs', () => {
+  const l1 = 'this is an introductory paragraph that is written to test hard-wrapping behavior,';
+  const l2 = 'and it continues on this second line without any punctuation right here';
+  const bq = '> This is a quoted blockquote line that should be separate from the text above';
+  const l3 = 'and this is a following line that also has enough characters to be in range,';
+  const l4 = 'along with another line so the run reaches three qualifying prose lines.';
+
+  // Neither side has >= 3 qualifying lines on its own:
+  // l1 (clause end) + l2 (mid-clause) = 2 lines
+  // l3 (clause end) + l4 (terminal period) = 1 qualifying line
+  // If joined, l1+l2+l3 = 3 lines and would fire falsely.
+  for (const sourceMode of ['plain', 'rendered-markdown']) {
+    for (const [name, sep] of [['LF', '\n'], ['CRLF', '\r\n'], ['lone CR', '\r']]) {
+      const text = [l1, l2, bq, l3, l4].join(sep);
+      const res = AIDetector.analyzeText(text, { ...HW_OPTION, sourceMode });
+      assert.equal(hwHits(res).length, 0, `${sourceMode} ${name}: blockquote must prevent bridging`);
+    }
+  }
+
+  // Multiple blockquotes between prose regions
+  const multiBq = [l1, l2, bq, '> second blockquote line', bq, l3, l4].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(multiBq, HW_OPTION)).length, 0, 'multiple blockquotes do not bridge');
+
+  // A qualifying run entirely before a blockquote still fires normally
+  const pQualifying = [mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70)].join('\n');
+  const textBefore = [pQualifying, bq, l1].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(textBefore, HW_OPTION)).length, 1, 'run before blockquote still fires');
+
+  // A qualifying run entirely after a blockquote still fires normally
+  const textAfter = [l1, bq, pQualifying].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(textAfter, HW_OPTION)).length, 1, 'run after blockquote still fires');
+});
+
+test('#122: nested HTML blocks and quoted attributes are safely excluded', () => {
+  // Quoted > inside single- and double-quoted attributes
+  const doubleQuotedAttr = [
+    '<div data-condition="x > y" class="wrapper">',
+    mkLine(70),
+    mkLine(70, ''),
+    mkLine(70),
+    '</div>',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(doubleQuotedAttr, HW_OPTION)).length, 0, 'double-quoted > in attribute');
+
+  const singleQuotedAttr = [
+    "<section data-expr='a > b'>",
+    mkLine(70),
+    mkLine(70, ''),
+    mkLine(70),
+    '</section>',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(singleQuotedAttr, HW_OPTION)).length, 0, 'single-quoted > in attribute');
+
+  // Nested same-name elements: outer element does not close prematurely at inner closing tag
+  const nestedSame = [
+    '<section class="outer">',
+    '<section class="inner">',
+    'inner content here',
+    '</section>',
+    mkLine(70),
+    mkLine(70, ''),
+    mkLine(70),
+    '</section>',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(nestedSame, HW_OPTION)).length, 0, 'nested same-name elements excluded');
+
+  // Different nested elements
+  const nestedDiff = [
+    '<article>',
+    '<div>',
+    mkLine(70),
+    mkLine(70, ''),
+    mkLine(70),
+    '</div>',
+    '</article>',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(nestedDiff, HW_OPTION)).length, 0, 'different nested elements excluded');
+
+  // Multiple independent HTML blocks
+  const multiBlocks = [
+    '<div>', mkLine(70), mkLine(70), '</div>',
+    '<div>', mkLine(70), mkLine(70), '</div>',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(multiBlocks, HW_OPTION)).length, 0, 'multiple independent blocks');
+
+  // Ordinary prose surrounding HTML blocks still fires
+  const proseAround = [
+    mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70),
+    '<div>', 'inner code block', '</div>',
+    mkLine(70, ''), mkLine(70), mkLine(70), mkLine(70),
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(proseAround, HW_OPTION)).length, 2, 'prose surrounding HTML blocks fires');
+
+  // Content beyond 100-line bound fails open
+  const longBlock = [
+    '<div>',
+    ...Array.from({ length: 105 }, (_, i) => (i === 50 ? mkLine(70, '') : mkLine(70))),
+    '</div>',
+  ].join('\n');
+  assert.ok(hwHits(AIDetector.analyzeText(longBlock, HW_OPTION)).length >= 1, 'unclosed/long block fails open');
+});
+
+test('#122: abbreviation-aware terminal punctuation does not sever runs on e.g. or i.e.', () => {
+  // e.g. followed by lowercase continuation
+  const egRun = [
+    'The release pipeline supports multiple packaging targets for distribution, e.g.',
+    'packages built for debian or ubuntu need specific architecture declarations,',
+    'while artifacts built for alpine require musl compatibility flags set properly,',
+    'and container images must specify the multi-arch manifest list explicitly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(egRun, HW_OPTION)).length, 1, 'e.g. lowercase continuation qualifies');
+
+  // i.e. followed by lowercase continuation
+  const ieRun = [
+    'The deployment cluster requires strict network ingress rules configured, i.e.',
+    'security group definitions must restrict access to authorized subnet ranges,',
+    'while internal routing tables isolate production traffic from testing clusters,',
+    'and gateway proxies monitor TLS certificate renewals on an automated schedule.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(ieRun, HW_OPTION)).length, 1, 'i.e. lowercase continuation qualifies');
+
+  // etc. in continuation context
+  const etcRun = [
+    'The package inventory tracks build dependencies like compiler headers, etc.',
+    'libraries compiled with position independent code flags enabled everywhere,',
+    'runtime archives bundled for deployment across diverse operating platforms,',
+    'and debug symbols stripped before uploading final releases to storage buckets.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(etcRun, HW_OPTION)).length, 1, 'etc. lowercase continuation qualifies');
+
+  // Abbreviations followed by genuine sentence endings (uppercase) must reset the run
+  const egSentenceEnd = [
+    'The release pipeline supports multiple packaging targets for distribution, e.g.',
+    'Packages built for debian or ubuntu need specific architecture declarations,',
+    'while artifacts built for alpine require musl compatibility flags set properly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(egSentenceEnd, HW_OPTION)).length, 0, 'e.g. uppercase continuation resets');
+
+  // Paragraph-final periods or terminal punctuation still terminate runs
+  const qBreak = [mkLine(70), 'a'.repeat(69) + '?', mkLine(70), mkLine(70)].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(qBreak, HW_OPTION)).length, 0, 'question mark terminates run');
+});
+
+test('#122: sign-off exclusion distinguishes email signatures from ordinary prose', () => {
+  // 1. Wrapped prose beginning with 'Thanks again for...' and containing an email address
+  const thanksProse = [
+    'Thanks again for helping us investigate this critical performance bottleneck,',
+    'because we are actively deploying the new caching middleware to each region',
+    'and you can reach our escalation team at support@example.com for any questions,',
+    'which ensures our infrastructure team responds promptly to all reported incidents.',
+  ].join('\n');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(thanksProse, HW_OPTION)).length,
+    1,
+    'wrapped prose beginning "Thanks again for..." and containing an email must still fire',
+  );
+
+  // 2. Wrapped prose beginning with 'Regards to...' and containing an email address
+  const regardsProse = [
+    'Regards to the entire engineering team following our extensive review today,',
+    'as we finalize the architectural specifications for the distributed storage',
+    'and feel free to email our coordinator at admin@example.com with extra notes,',
+    'so that all requirements are fully documented before the planning milestone.',
+  ].join('\n');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(regardsProse, HW_OPTION)).length,
+    1,
+    'wrapped prose beginning "Regards to..." and containing an email must still fire',
+  );
+
+  // 3. Original regression scenario: prose beginning with 'Best regards from the whole platform team...'
+  // containing an email address later in the paragraph is not mistaken for a standalone sign-off
+  const bestRegardsProse = [
+    'Best regards from the whole platform team after this long review thread here,',
+    'Alice Example-Albertstein, Senior Staff Engineer of Platform Reliability Engineering,',
+    'You can reach me any weekday at alice.example-albertstein@example-company-name.com',
+    'for questions about the runner cache or the rollout schedule from last week.',
+  ].join('\n');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(bestRegardsProse, HW_OPTION)).length,
+    1,
+    'prose beginning "Best regards from..." and containing an email must still fire',
+  );
+
+  // 4. Genuine standalone sign-off followed by a name/title and email remains excluded
+  const standaloneSignature = [
+    'Best regards,',
+    'Jane Doe, Principal Systems Architect of Infrastructure Operations,',
+    'You can reach me at jane.doe@example.com for questions about the migration,',
+    'and our team will be monitoring the service status dashboard throughout today.',
+  ].join('\n');
+  assert.equal(
+    hwHits(AIDetector.analyzeText(standaloneSignature, HW_OPTION)).length,
+    0,
+    'standalone "Best regards," followed by name and email remains excluded',
+  );
+
+  // 4. Standalone sign-off without an email does NOT exclude the paragraph if it forms a wrapped run
+  const standaloneNoEmail = [
+    'Best regards,',
+    mkLine(70, ''),
+    mkLine(70),
+    mkLine(70),
+  ].join('\n');
+  // 'Best regards,' is short (<60 cols) so it breaks, but the subsequent 3 wrapped lines fire
+  assert.equal(
+    hwHits(AIDetector.analyzeText(standaloneNoEmail, HW_OPTION)).length,
+    1,
+    'standalone sign-off without an email does not exclude subsequent wrapped lines',
+  );
+});
+
+test('#122: maintainer regression — period-ended line inside a continuing paragraph continues the run', () => {
+  // Six-line wrapped paragraph where line 3 ends in a period near margin column.
+  // The run must not flush early and must report exactly one finding.
+  const sixLines = [
+    'This is the first line of a long paragraph that has been wrapped to test the',
+    'hard-wrap artifact detector implementation and ensure that sentences that span',
+    'multiple lines are tracked properly. Here is a sentence starting right here and',
+    'continuing onto the next line to demonstrate the maintainer regression where a',
+    'period appears mid-paragraph at the end of a line near margin columns and should',
+    'not prematurely flush the run before the paragraph actually concludes cleanly.',
+  ].join('\n');
+  const hits = hwHits(AIDetector.analyzeText(sixLines, HW_OPTION));
+  assert.equal(hits.length, 1, 'must report exactly one finding for the six-line wrapped paragraph');
+  assert.equal(hits[0].text, '5 consecutive prose lines hard-wrapped at 60–90 columns');
+});
+
+test('#122: period-ended continuation near paragraph beginning', () => {
+  // Line 1 ends in a period, followed by lines 2 and 3 continuing the paragraph with mid-clause breaks.
+  const earlyPeriod = [
+    'The team completed the urgent audit of the authentication and billing subsystem.',
+    'We tracked down the concurrency bottleneck in the distributed session cache,',
+    'and verified that database connections remain healthy under sustained traffic,',
+    'which gives us confidence to proceed with the planned production rollout today.',
+  ].join('\n');
+  const hits = hwHits(AIDetector.analyzeText(earlyPeriod, HW_OPTION));
+  assert.equal(hits.length, 1, 'period on line 1 continues into paragraph and flags');
+});
+
+test('#122: ordinary one-sentence-per-line prose remains clean', () => {
+  // Each line is a complete sentence ending in a period with no mid-clause breaks.
+  const ospl = [
+    'This is the first sentence written on its own line and ending in a period.',
+    'Here is the second sentence written on its own line and ending in a period.',
+    'Then comes a third sentence also on its own line and ending with a period.',
+    'Finally a fourth sentence completes this paragraph on its own line here.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(ospl, HW_OPTION)).length, 0,
+    'one-sentence-per-line prose without mid-clause breaks must not fire');
+});
+
+test('#122: paragraph-final period does not bridge across blank lines or structural boundaries', () => {
+  // Two separate 2-line paragraphs ending in periods: neither alone reaches 3 lines,
+  // and the blank line must prevent bridging.
+  const twoShortParagraphs = [
+    'This is the first short line of prose wrapped across the column boundary,',
+    'and this is the second line of the paragraph which concludes with a period.',
+    '',
+    'Here begins another paragraph that also wraps across two lines in the band,',
+    'and ends with another period without sufficient length to form a run alone.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(twoShortParagraphs, HW_OPTION)).length, 0,
+    'paragraph-final period cannot bridge across a blank line');
+
+  // Period before a Markdown heading
+  const beforeHeading = [
+    'This is a wrapped prose line that precedes the final sentence of this block,',
+    'and finishes with a period right before the next section header begins.',
+    '## Next Section',
+    'Here is a continuation line that should never be bridged to the previous block,',
+    'because the structural heading clearly separates the two prose sections.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(beforeHeading, HW_OPTION)).length, 0,
+    'paragraph-final period cannot bridge across a heading');
+});
+
+test('#122: exclamation marks, question marks, and ellipses terminate runs', () => {
+  const exclRun = [
+    'packages built for debian or ubuntu need specific architecture declarations,',
+    'This is a sentence ending with an exclamation mark at margin column!',
+    'while artifacts built for alpine require musl compatibility flags set properly,',
+    'and container images must specify the multi-arch manifest list explicitly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(exclRun, HW_OPTION)).length, 0, '! terminates run');
+
+  const questRun = [
+    'packages built for debian or ubuntu need specific architecture declarations,',
+    'Why is this sentence ending with a question mark at margin column?',
+    'while artifacts built for alpine require musl compatibility flags set properly,',
+    'and container images must specify the multi-arch manifest list explicitly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(questRun, HW_OPTION)).length, 0, '? terminates run');
+
+  const ellipsisRun = [
+    'packages built for debian or ubuntu need specific architecture declarations,',
+    'This is a sentence ending with an ellipsis character at margin column…',
+    'while artifacts built for alpine require musl compatibility flags set properly,',
+    'and container images must specify the multi-arch manifest list explicitly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(ellipsisRun, HW_OPTION)).length, 0, '… terminates run');
+
+  const tripleDotsRun = [
+    'packages built for debian or ubuntu need specific architecture declarations,',
+    'This is a sentence ending with three literal dots at margin column...',
+    'while artifacts built for alpine require musl compatibility flags set properly,',
+    'and container images must specify the multi-arch manifest list explicitly.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(tripleDotsRun, HW_OPTION)).length, 0, '... terminates run');
+});
+
+test('#574: wraps before proper nouns, "I", digits, and closing brackets fire', () => {
+  const properNounWrap = [
+    'This series teaches the fetch code to honour the new protocol option when the',
+    'Git server advertises it, and falls back to the old behaviour when the remote does',
+    'not, so that existing setups keep working without any change to their config',
+    'files or to the hooks that some larger installations have come to depend on.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(properNounWrap, HW_OPTION)).length, 1,
+    'wrap before proper noun ("Git") must fire');
+
+  const pronounIWrap = [
+    'This series teaches the fetch code to honour the new protocol option when the',
+    'I noticed the remote advertises it, and falls back to the old behaviour when it',
+    'does not, so that existing setups keep working without any change to config',
+    'files or to the hooks that some larger installations have come to depend on.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(pronounIWrap, HW_OPTION)).length, 1,
+    'wrap before "I" must fire');
+
+  const digitWrap = [
+    'This series teaches the fetch code to honour the new protocol option when the',
+    '42 servers advertise it, and falls back to the old behaviour when the remote',
+    'does not, so that existing setups keep working without any change to config',
+    'files or to the hooks that some larger installations have come to depend on.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(digitWrap, HW_OPTION)).length, 1,
+    'wrap before a digit ("42") must fire');
+
+  const bracketWrap = [
+    'We updated the pipeline to validate incoming tokens (see RFC 7519 for details)',
+    'GitHub Actions workflows now cache the compiled artifacts between consecutive',
+    'runs, which cuts total CI wall time nearly in half across every pull request',
+    'that touches the core engine or the bundled distribution packages in the repo.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(bracketWrap, HW_OPTION)).length, 1,
+    'line ending in closing bracket before capitalized continuation and lowercase follow-up must fire');
+
+  const inlineMarkdownWrap = [
+    'This series teaches the fetch code to honour the new protocol option when the',
+    '*remote* server advertises it, and falls back to the old behaviour when it',
+    '*does* not, so that existing setups keep working without any change to config',
+    'files or to the hooks that some larger installations have come to depend on.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(inlineMarkdownWrap, HW_OPTION)).length, 1,
+    'inline Markdown lowercase continuation (*remote*) must be recognized');
+
+  const unicodeWordEndingWrap = [
+    'This series teaches the fetch code to honour the new protocol option at the café',
+    'GitHub Actions workflows now cache the compiled artifacts between consecutive',
+    'runs, which cuts total CI wall time nearly in half across every pull request',
+    'that touches the core engine or the bundled distribution packages in the repo.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(unicodeWordEndingWrap, HW_OPTION)).length, 1,
+    'Unicode word ending (café) before capitalized continuation must fire');
+
+  const commaPeriodCapitalizedWrap = [
+    'We rebuilt the cache layer for the release branch and its deploy targets,',
+    'GitHub Actions now reuse compiled artifacts across every pull request run.',
+    'The total CI wall time dropped nearly in half for the core engine changes,',
+    'CI dashboards confirm it across the bundled distribution packages as well.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(commaPeriodCapitalizedWrap, HW_OPTION)).length, 1,
+    'comma/period-ended run with capitalized continuations must still fire');
+});
+
+test('#574: all-capitalized unpunctuated verse and address blocks stay clean', () => {
+  const unpunctuatedVerse = [
+    'Around his bed his friends and family but of them he is not aware',
+    'His life journey about to end old Joe the ex footballer player',
+    'On his back his eyes closed to his surroundings the life ebbing away',
+    'Last month he celebrated his eightieth birthday and today his final day.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(unpunctuatedVerse, HW_OPTION)).length, 0,
+    'unpunctuated verse with all-capitalized line starts must not fire');
+
+  const addressBlock = [
+    'Office of the Registrar, Department of Graduate Admissions and Student Records,',
+    'Room 214, Second Floor, North Administration Building, University Campus West,',
+    '1200 Old College Road, Post Office Box 4410, Riverside Station, Springfield,',
+    'Hampden County, Massachusetts 01109, United States of America',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(addressBlock, HW_OPTION)).length, 0,
+    'comma-ended address block without lowercase continuations must not fire');
+
+  const mixedCaseAddressBlock = [
+    'Office of the Registrar, Department of Graduate Admissions and Student Records,',
+    'Room 214, Second Floor, North Administration Building, University Campus West,',
+    'attn: Administrative Office, Post Office Box 4410, Riverside Station, Springfield,',
+    'Hampden County, Massachusetts 01109, United States of America',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(mixedCaseAddressBlock, HW_OPTION)).length, 0,
+    'mixed-case comma-ended address block with lowercase attn: line must not fire');
+
+  const pronounIVerse = [
+    'I stood upon the ancient wall and watched the river running slow',
+    'I felt the morning wind against my face and knew that I had come',
+    'I heard the bells across the valley ringing out a solemn toll',
+    'I turned and walked the long road home beneath the fading light',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(pronounIVerse, HW_OPTION)).length, 0,
+    'unpunctuated verse whose lines start with "I" must not fire');
+
+  const digitStartVerse = [
+    '1000 years before the tower fell the watchers stood on stone',
+    '2000 lanterns burned along the river through the winter night',
+    '3000 riders crossed the northern border by the morning light',
+    '4000 voices rose together in the courtyard as the bells rang',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(digitStartVerse, HW_OPTION)).length, 0,
+    'unpunctuated verse whose lines start with digits must not fire');
+
+  const unpunctuatedAddressBlock = [
+    'Registrar Office Building Room Two Fourteen North Campus West Wing',
+    'Administration Records Department Graduate Admissions Student Office',
+    'Financial Aid Office Suite One Thousand Two Hundred Old College Road',
+    'Springfield Massachusetts Zero One One Zero Nine United States Dept',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(unpunctuatedAddressBlock, HW_OPTION)).length, 0,
+    'unpunctuated capitalized address block without lowercase continuations must not fire');
+
+  const titledLinkRefs = [
+    '[rfc7519]: https://datatracker.ietf.org/doc/html/rfc7519 "JWT Specification"',
+    '[git-v2]: https://git-scm.com/docs/gitprotocol-v2 "Git Wire Protocol v2 Doc"',
+    '[cmark]: https://spec.commonmark.org/0.31.2/#link-reference-definitions',
+    '[ecma262]: https://tc39.es/ecma262/#sec-pattern-semantics "RegExp Spec"',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(titledLinkRefs, HW_OPTION)).length, 0,
+    'titled Markdown link reference definitions in 60-90 col band must not fire');
+
+  const bareLinkRefs = [
+    '[rfc7519]: https://datatracker.ietf.org/doc/html/rfc7519#section-4.1.1',
+    '[git-v2]: https://git-scm.com/docs/gitprotocol-v2#capabilities-advert',
+    '[cmark]: https://spec.commonmark.org/0.31.2/#link-reference-definitions',
+    '[ecma262]: https://tc39.es/ecma262/#sec-pattern-semantics-runtime',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(bareLinkRefs, HW_OPTION)).length, 0,
+    'bare-URL Markdown link reference definitions in 60-90 col band must not fire');
+
+  // Documented known limit (#574): unpunctuated mixed-case enjambed verse with a
+  // lowercase-start line in the 60-90 column band fires.
+  const mixedCaseEnjambedVerse = [
+    'I walked along the grey shore at dawn and watched the cold tide roll',
+    'Over the stones where my father used to stand and cast his line out',
+    'and wondered if the gulls remembered him the way the water seemed to',
+    'Before the morning light came up across the harbour and the boats.',
+  ].join('\n');
+  assert.equal(hwHits(AIDetector.analyzeText(mixedCaseEnjambedVerse, HW_OPTION)).length, 1,
+    'known limit: mixed-case enjambed verse with lowercase line start fires');
+});
+
+
+// #481: a fenced code block opened on a list item's own line ("- ~~~md",
+// "1. ```js"). fenceRanges(), the HTML-comment masker and the ignore-marker
+// scan missed the opener and read its closer as a new fence that never
+// closed, hiding the rest of the document from every check that skips code.
+// The fix is fail-closed (simpleListFences in patterns.js): it recognizes one
+// simple shape, and refuses any input with a construct that could change how
+// that shape renders, reading such input exactly as before.
+const DASH_PROSE = 'We moved — slowly — to the new host. Then the disks failed — twice — in one week.';
+const dashCount = (text, sourceMode) => AIDetector.analyzeText(text, { sourceMode }).issues
+  .filter((i) => i.type === 'em-dash').map((i) => Number(i.text.match(/^\d+/)[0]));
+
+// Simple shapes. Each fence closes, so the four prose dashes after it count
+// and the dashes inside it do not.
+const SIMPLE_481 = [
+  ['a bullet with a tilde fence', '- ~~~markdown\n  code — x\n  ~~~'],
+  ['a star with a backtick fence', '* ```js\n  code — x\n  ```'],
+  ['an ordered item', '1. ~~~\n   code — x\n   ~~~'],
+  ['a two-digit ordered item', '10. ```md\n    code — x\n    ```'],
+  ['a closer three columns past the content', '+ ~~~\n  code — x\n     ~~~'],
+  ['a closer-shaped line four columns past the content', '- ~~~\n  a\n      ~~~\n  b — c\n  ~~~'],
+  ['a longer closer', '- ~~~\n  code — x\n  ~~~~~'],
+  ['a fence after a blank line', 'Intro.\n\n- ~~~\n  code — x\n  ~~~'],
+  ['a sibling of an earlier item', '1. a\n2. ~~~\n   code — x\n   ~~~'],
+  ['two sibling fences', '- ~~~\n  a — b\n  ~~~\n- ~~~\n  c — d\n  ~~~'],
+  ['a blank line in the body', '- ~~~\n  a — b\n\n  c — d\n  ~~~'],
+  ['a "<!--" in the body', '- ~~~html\n  <!-- c — x\n  ~~~'],
+  // Refusals apply outside accepted bodies: a "<" or an underline-only
+  // line inside one is code (Codex review of the fail-closed head).
+  ['a "<" in the body', '- ~~~\n  x < y\n  ~~~'],
+  ['an underline-only line in the body', '- ~~~\n  ---\n  ~~~'],
+  ['an ignore marker in the body', '- ~~~md\n  <!-- avoid-ai-writing:ignore-start -->\n  ~~~'],
+  ['a list-marker line in the body', '- ~~~md\n  - ```\n  code — x\n  ~~~'],
+];
+
+test('#481: a simple list-item fence closes, so the prose after it is read', () => {
+  for (const [name, fence] of SIMPLE_481) {
+    for (const sourceMode of ['plain', 'rendered-markdown']) {
+      const eol = fence.includes('\r\n') ? '\r\n' : '\n';
+      assert.deepEqual(dashCount(fence + eol + eol + DASH_PROSE, sourceMode), [4], `${name} (${sourceMode})`);
+    }
+  }
+});
+
+test('#481: prose that shares a document with a simple list-item fence is still detected', () => {
+  // Must still fire: dashes before the fence, and in an item after it.
+  const text = 'We moved — slowly — on.\n\n- ~~~\n  code — x\n  ~~~\n- then — twice — it failed.\n\n' + DASH_PROSE;
+  for (const sourceMode of ['plain', 'rendered-markdown']) assert.deepEqual(dashCount(text, sourceMode), [8], sourceMode);
+});
+
+// Each input refuses (or is not the simple shape), so the result must be
+// what the detector reported before #481, as pinned by the snapshot. The second group carries a simple fence next to
+// one refusing construct.
+const UNCHANGED_481 = [
+  ['a top-level backtick fence', '```js\nx — y\n```\n\n' + DASH_PROSE],
+  ['a top-level tilde fence, unclosed', '~~~\nx — y\n\n' + DASH_PROSE],
+  ['a longer closer and a nested shorter run', '````md\n```\nx — y\n```\n````\n\n' + DASH_PROSE],
+  ['an info string with a backtick', '```npm install``` is the first step — then the build.\n\n' + DASH_PROSE],
+  ['a tab-indented fence (one column)', '\t```md\n## Heading\n\t```\n\n' + DASH_PROSE],
+  ['a four-space fence line', 'Intro paragraph.\n\n    ```\n    x — y\n    ```\n\n' + DASH_PROSE],
+  ['a closer followed by a no-break space', '~~~\nx — y\n~~~\u00a0\n\n' + DASH_PROSE],
+  ['bare CR line ends', ['Intro.', '~~~', 'x — y', '~~~', DASH_PROSE].join('\r')],
+  ['U+2028 line ends', ['Intro.', '~~~', 'x — y', '~~~', DASH_PROSE].join('\u2028')],
+  ['CRLF line ends', ['Intro.', '~~~', 'x — y', '~~~', DASH_PROSE].join('\r\n')],
+  ['a list item with an indented fence below it', '- item\n\n  ```\n  x — y\n  ```\n\n' + DASH_PROSE],
+  ['list items without fences', '- one — a\n- two — b\n1. three — c\n\n' + DASH_PROSE],
+  ['a list fence with a backtick in its info string', '- ```npm``` install\n  x — y\n\n' + DASH_PROSE],
+  ['a list marker inside a top-level fence', '```markdown\n- ```\n  x — y\n```\n\n' + DASH_PROSE],
+  ['an opener after paragraph text', 'Some paragraph text here.\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['an opener after a heading', '# Notes\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['five spaces after the marker', '-     ~~~\n      x — y\n      ~~~\n\n' + DASH_PROSE],
+  ['an opener indented four spaces', '    - ~~~\n      x — y\n      ~~~\n\n' + DASH_PROSE],
+  ['an unclosed list-item fence', '- ~~~\n  x — y\n\n' + DASH_PROSE],
+  ['a body line left of the content column', '- ~~~\n x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a tab in a body line', '- ~~~\n\tx — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a tab before a later line', '- ~~~\n  x — y\n  ~~~\n\n\tcode\n\n' + DASH_PROSE],
+  ['refused: a comment at a line start', '- ~~~\n  x — y\n  ~~~\n\n<!-- note -->\n\n' + DASH_PROSE],
+  ['refused: an inline comment', '- ~~~\n  x — y\n  ~~~\n\nSee <!-- note --> this.\n\n' + DASH_PROSE],
+  ['refused: an HTML block', '<div>\nhi\n</div>\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: an ignore region', '<!-- avoid-ai-writing:ignore-start -->\nx — y\n<!-- avoid-ai-writing:ignore-end -->\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a blockquote', '> quoted — here\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a thematic break', '---\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a Setext underline', 'Title\n=====\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: an empty item', '-\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: CRLF line ends', '- ~~~\r\n  code — x\r\n  ~~~\r\n\r\n' + DASH_PROSE],
+  ['refused: a bare CR inside a body line', '- ~~~\n  x — y\r~~~\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: an item that ends before its closer, beside a simple fence', '- ~~~\n  a — b\nPara\n\n- ~~~\n  c — d\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: an opener never closed, after a simple fence', '- ~~~\n  c — d\n  ~~~\n\n' + DASH_PROSE + '\n\n- ~~~\n  a — b'],
+  ['refused: a tab after spaces in a body line', '- ~~~\n  \tx — y\n  ~~~\n\n' + DASH_PROSE],
+  ['a list opener whose info string holds a backtick', '- ```a`\n  x — y\n  ```\n\n' + DASH_PROSE],
+  ['refused: a closer with a trailing tab', '- ~~~\n  code — x\n  ~~~\t\n\n' + DASH_PROSE],
+  ['refused: a tab after a list marker (Codex 982fa45)', '-\t~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a tab after an outer marker before a later list fence', '-\tx\n\n- ~~~\n  code — x\n  ~~~\n\n' + DASH_PROSE],
+  ['refused: a thematic break with a trailing tab', '- ~~~\n  x — y\n  ~~~\n\n---\t\n\n' + DASH_PROSE],
+  ['refused: a quote line indented four spaces', '- ~~~\n  code — x\n  ~~~\n\n    > note\n\n' + DASH_PROSE],
+  ['refused: a bare CR', '- ~~~\r  x — y\r  ~~~\r\r' + DASH_PROSE],
+  ['refused: U+2029', '- ~~~\n  x — y\n  ~~~\n\n\u2029' + DASH_PROSE],
+  ['refused: NEL', '- ~~~\n  x — y\n  ~~~\n\n\u0085' + DASH_PROSE],
+  ['refused: a zero-width space', '- ~~~\n  x — y\n  ~~~\n\n\u200b' + DASH_PROSE],
+  ['refused: a top-level fence with a backtick info string', '- ~~~\n  x — y\n  ~~~\n\n```a``` b\n\n' + DASH_PROSE],
+];
+
+// Every reproduction from the #483 reviews (Codex rounds 1 to 3, the Codex
+// confirm, Gemini). Each must match its snapshot (taken where it equals the
+// pre-#481 result), and a simple shape listed in ACCEPTED_481 must also
+// give its CommonMark result.
+const REVIEW_481 = [
+  ['r1 heading then 2. with ignore marker', '# Notes\n2. ~~~\n   <!-- avoid-ai-writing:ignore-start -->\n   ~~~\n\n' + DASH_PROSE],
+  ['r1 wrapped item then 2.', '1. One\n   wraps here.\n2. ~~~\n   ' + DASH_PROSE],
+  ['r1 bullet then 2.', '- First item\n2. ~~~\n   ' + DASH_PROSE],
+  ['r1 fence line in a comment (plain)', '<!--\n- ~~~\n  -->\n  ' + DASH_PROSE],
+  ['r1 five spaces after marker', '-     ~~~\n      ' + DASH_PROSE],
+  ['r1 CR list fence with comment', '- ~~~\r  <!--\r  ~~~\r' + DASH_PROSE],
+  ['r1 comment later in item', '10. ~~~\n    ~~~\n\n    <!-- ' + DASH_PROSE + ' -->\n\n' + DASH_PROSE],
+  ['r1 U+2028 in info', '- ~~~a\u2028b\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['r2 paragraph continued by 2.', 'There were\n2. items left.\n3. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['r2 nested 2. in parent paragraph', '1. Parent\n   2. ~~~\n      x — y\n      ~~~\n\n' + DASH_PROSE],
+  ['r2 Setext dash then 2.', 'Title\n-\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['r2 other delimiter', '1. First\n2) ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['r2 bare CR opener after intro', 'Intro\r- ~~~\r  <!--\r  ~~~\r' + DASH_PROSE],
+  ['r2 indented code then list fence', '    old code\n\n10. ~~~\n    ~~~\n\n    <!-- x — y -->\n\n' + DASH_PROSE],
+  ['r2 raw HTML div', '<div>\n- ~~~\n  x — y\n  ~~~\n</div>\n\n' + DASH_PROSE],
+  ['r2 U+200B line', '- ~~~\n  a — b\n\u200b\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['r3 hanging indent', 'Intro\n    1. text\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['r3 literal inside 4-space fence', '- Notes\n\n    ~~~~\n  - ~~~\n    x — y\n    ~~~~\n\n' + DASH_PROSE],
+  ['r3 ordered after indented code', '    echo hi\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['r3 marker in comment after list fence', '- ~~~\n    ~~~\n\n    <!--\n  <!-- avoid-ai-writing:ignore-start -->\n\n' + DASH_PROSE],
+  ['r3 bare CR closer then comment', '- ~~~\r  ~~~\r<!-- x — y -->\n\n' + DASH_PROSE],
+  ['r3 refused openers', 'Examples start here.\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n2. ~~~\n' + DASH_PROSE],
+  ['c1 nested item before 11.', '10. First item\n    - Nested item\n11. ~~~\n    x — y\n    ~~~\n\n' + DASH_PROSE],
+  ['c3 lone =', 'Intro\n=\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['c3 empty +', 'Intro\n+\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['c4 indented comment after item', '100. ~~~\n     ~~~\n\n    <!--\n<!-- avoid-ai-writing:ignore-start -->\n\n' + DASH_PROSE + '\n\n<!-- avoid-ai-writing:ignore-end -->'],
+  ['c5 opener inside comment', '<!--\n- ~~~\n  x — y\n  ~~~\n-->\n\n' + DASH_PROSE],
+  ['g1 over-indented nested', '- a\n      - b\n  2. ~~~\n     x — y\n     ~~~\n\n' + DASH_PROSE],
+  ['g2a ===', '===\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g2a =', '=\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g2a heading ===', '# Heading\n===\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g2a - then =', '-\n  =\n  2. ~~~\n     x — y\n     ~~~\n\n' + DASH_PROSE],
+  ['g2b --', '--\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g3 inline triple backtick', '```npm``` is a tool.\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g4 blockquote', '> quoted para\n2. ~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g5 pre block', '<pre>\n- ~~~\n  x — y\n</pre>\n\n' + DASH_PROSE],
+  ['g6a tab-indented', '\t- ~~~\n\t  x — y\n\n' + DASH_PROSE],
+  ['g6b tabs after marker', '-\t\t~~~\n   x — y\n   ~~~\n\n' + DASH_PROSE],
+  ['g7a top fence after list fence, ignore', '- ~~~\n  ~~~\n\n```\ncode\n```\n\n    <!--\n<!-- avoid-ai-writing:ignore-start -->\n\n' + DASH_PROSE + '\n\n<!-- avoid-ai-writing:ignore-end -->'],
+  ['g7b top fence after list fence, comment', '- ~~~\n  ~~~\n\n```\ncode\n```\n\n    <!-- ' + DASH_PROSE],
+  ['g8 nested item comment', '- ~~~\n  ~~~\n\n  - nested item\n\n      <!--\n<!-- avoid-ai-writing:ignore-start -->\n-->\n\n' + DASH_PROSE],
+  ['g9 6-space code in item', '- ~~~\n  ~~~\n\n      <!-- literal comment in 6-space indented code inside item\n\n' + DASH_PROSE],
+  ['g10a end-item then indented comment', '100. ~~~\n     code\n\n    <!--\n<!-- avoid-ai-writing:ignore-start -->\n\n' + DASH_PROSE + '\n\n<!-- avoid-ai-writing:ignore-end -->'],
+  ['g10b 6-space after closer', '- ~~~\n  code\n  ~~~\n      <!--\n<!-- avoid-ai-writing:ignore-start -->\n\n' + DASH_PROSE + '\n\n<!-- avoid-ai-writing:ignore-end -->'],
+  ['g11a comment in a prior fence', '```html\n<!--\n```\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['g11a comment in inline code', '`<!--`\n\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['g11b closed <!-->', '<!-->\n- ~~~\n  x — y\n  ~~~\n\n' + DASH_PROSE],
+  ['g12a empty + then nested 2.', '+\n  2. ~~~\n     x — y\n     ~~~\n\n' + DASH_PROSE],
+  ['g12b deep closer then 2.', '- ~~~\n  code\n    ~~~\n  2. ~~~\n     x — y\n     ~~~\n\n' + DASH_PROSE],
+  ['g12c comment block then 2.', '<!-- comment -->\n2. ~~~\n   <!--\n   ~~~\n\n' + DASH_PROSE],
+  ['g13 tab body', '- ~~~\n\tx — y\n\t~~~\n\n' + DASH_PROSE],
+  ['g13 third-level nested fence', '- outer\n  - inner\n    - ~~~\n      x — y\n      ~~~\n\n' + DASH_PROSE],
+  ['g13 bare CR rendered', 'intro\r- ~~~\r  <!--\r  ~~~\r\r' + DASH_PROSE],
+  ['f1 closer with a trailing tab', 'The team checked the server logs yesterday morning and wrote a short report.\n\n10. ```\n    code\n    ```\t\n    Prose after closer — one — two — three.\n    ```\n'],
+  ['f2 tab closer inside a top fence', '```\n\t```\n```\n\n- ```\n  code\n  ```\n\n' + DASH_PROSE],
+  ['f3a indented > after a paragraph', 'Some prose paragraph here.\n    > quoted line\n2.  ```\n    code — one — two — three\n    ```\n\nThe team checked the server logs yesterday morning and wrote a short report.'],
+  ['f3b no-break space before >', 'Some prose paragraph here.\n\n\u00a0> quoted line\n2.  ```\n    code — one — two — three\n    ```\n\nThe team checked the server logs yesterday morning and wrote a short report.'],
+  ['f4a roleplay marker before an item', 'The team checked the server logs yesterday morning and wrote a short report.\n\n*nods*   - ```\n     code — one — two — three\n     ```\n'],
+  ['f4a roleplay line before 2.', 'Some prose paragraph here.\n*nods*\n2.  ```\n    code — one — two — three\n    ```\n\nThe team checked the server logs yesterday morning and wrote a short report.'],
+  ['f4b roleplay marker in a body', '- ```\n  *nods*```\n  code — one\n  ```\n\n' + DASH_PROSE],
+  ['f4c roleplay before a break', '*nods*---\n\n- ~~~\n  <!-- comment\n  ~~~\n\n' + DASH_PROSE],
+  ['f5a frontmatter with tabs', '---\t\ntitle: test\n---\t\n2.  ```\n    code — one — two — three\n    ```\n\nThe team checked the server logs yesterday morning and wrote a short report.'],
+  ['f5b frontmatter hiding a quote', '---\t\ntitle: test\n```\n---\t\n\nSome prose paragraph here.\n> quoted line\n2.  ```\n    code — one — two — three\n    ```\n\nThe team checked the server logs yesterday morning and wrote a short report.'],
+  ['f6 item paragraph right after the closer', '10. ```\n    code\n    ```\n    The code-base is ready and we checked the server logs yesterday morning.'],
+  ['f7a inline <code> before a fence', 'Use the <code> tag carefully.\n\n- ```html\n  </code>\n  <!-- avoid-ai-writing:ignore-start -->\n  ```\n\n' + DASH_PROSE],
+  ['f7b inline <code> with paired markers', 'Use the <code> tag carefully.\n\n- ```html\n  </code>\n  <!-- avoid-ai-writing:ignore-start -->\n  x\n  <!-- avoid-ai-writing:ignore-end -->\n  ```\n\n' + DASH_PROSE],
+  ['f8 code span into a body', 'Use `x\n\n- ~~~\n  y`z\n  <!-- avoid-ai-writing:ignore-start -->\n  ~~~\n\n' + DASH_PROSE],
+  ['k1 indented fence in an item, then a top-level fence', '- x\n\n  ~~~\n~~~\n\n- ```\n  x\n  ```\n\n' + DASH_PROSE],
+  ['k2 four-space fence inside an item, then a nested list fence', '- x\n\n    ~~~\n\n  - ~~~\n    code — x\n    ~~~\n\n' + DASH_PROSE],
+  ['k2 five-space backtick fence inside an item', '- x\n\n     ```\n\n  - ```\n    code — x\n    ```\n\n' + DASH_PROSE],
+  ['k2 six-space fence line in an item', '1. x\n\n      ~~~\n\n   - ~~~\n     code — x\n     ~~~\n\n' + DASH_PROSE],
+  ['k2 fence line in top-level indented code', 'Intro.\n\n    ~~~\n    code\n\n- ~~~\n  code — x\n  ~~~\n\n' + DASH_PROSE],
+  ['k2 deep fence line after a list fence', '- ~~~\n  a\n  ~~~\n\n        ~~~\n\n- ~~~\n  code — x\n  ~~~\n\n' + DASH_PROSE],
+  ['c693 nested', 'Intro\n- ~~~~\n\n  - ~~~\n    code — x\n    ~~~\n\n' + DASH_PROSE],
+  ['c693 nestedExtra', 'Intro\n- ~~~~\n  first — line\n\n  - ~~~\n    code — x\n    ~~~\n\n' + DASH_PROSE],
+  ['c693 secondItem', '1. First item\n   continued here.\n2. ~~~~\n\n   - ~~~\n     code — x\n     ~~~\n\n' + DASH_PROSE],
+];
+// Simple shapes among the reproductions, with the dash counts CommonMark
+// gives (checked against markdown-it 14).
+const ACCEPTED_481 = {
+  'g11a comment in a prior fence': [4],
+  'f8 code span into a body': [4],
+};
+
+// The class the Codex confirm of 693232e found in 140 variants: an opener
+// the scan declines (no blank line before it, or another declined shape)
+// still opens a fence in CommonMark, and its body holds what looks like an
+// opener. Every combination must read exactly as on main.
+function declinedOpenerCases() {
+  const contexts = [
+    ['after a paragraph', 'Intro\n'],
+    ['after a heading', '# Heading\n'],
+    ['after an item continuation', '- a\n  more here.\n'],
+    ['after a wrapped ordered item', '1. First item\n   continued here.\n'],
+  ];
+  const markers = ['- ', '* ', '+ ', '1. ', '2. ', '10) '];
+  const outers = ['~~~~', '````'];
+  const cases = [];
+  for (const [where, before] of contexts) {
+    for (const marker of markers) {
+      const pad = ' '.repeat(marker.length);
+      for (const outer of outers) {
+        const inner = outer[0] === '~' ? '~~~' : '```';
+        for (const [form, nested] of [['bullet', '- '], ['ordered', '1. ']]) {
+          const npad = pad + ' '.repeat(nested.length);
+          for (const [gap, mid] of [['blank', '\n'], ['text', pad + 'first — line\n\n']]) {
+            const text = before + marker + outer + '\n' + mid + pad + nested + inner + '\n'
+              + npad + 'code — x\n' + npad + inner + '\n\n' + DASH_PROSE;
+            cases.push([`declined ${marker.trim()} ${outer} ${where}, nested ${form}, ${gap}`, text]);
+          }
+        }
+      }
+    }
+  }
+  return cases;
+}
+
+test('#481: the declined-opener class has at least 140 variants', () => {
+  assert.ok(declinedOpenerCases().length >= 140);
+});
+test('#481: inputs outside the simple shape match their snapshot', () => {
+  const mismatches = [];
+  let compared = 0;
+  let accepted = 0;
+  const declined = declinedOpenerCases();
+  for (const [name, text] of [...UNCHANGED_481, ...REVIEW_481, ...declined]) {
+    for (const sourceMode of ['plain', 'rendered-markdown']) {
+      // The simple shapes among the reproductions keep their fixed
+      // CommonMark dash counts as well.
+      if (ACCEPTED_481[name]) {
+        assert.deepEqual(dashCount(text, sourceMode), ACCEPTED_481[name], `${name} (${sourceMode})`);
+        accepted += 1;
+      }
+      const key = checkSnapshot('481', name, sourceMode, AIDetector.analyzeText(text, { sourceMode }));
+      if (key) mismatches.push(key);
+      compared += 1;
+    }
+  }
+  assert.deepEqual(mismatches, [], SNAPSHOT_HINT);
+  assert.equal(compared, (UNCHANGED_481.length + REVIEW_481.length + declined.length) * 2);
+  assert.equal(accepted, Object.keys(ACCEPTED_481).length * 2, 'every accepted case is in the corpus');
+});
+
+test('#481: the list-item fence scan is linear', () => {
+  const runs = [
+    ['simple fences', (n) => '- ~~~\n  x\n  ~~~\n'.repeat(n) + '\n' + DASH_PROSE],
+    ['refused openers', (n) => 'Examples start here.\n' + '2. ~~~\n'.repeat(n) + DASH_PROSE],
+  ];
+  for (const [name, build] of runs) {
+    const { small, large } = timeScaling(build, 1000, { sourceMode: 'rendered-markdown' });
+    assert.ok(large < small * 8, `${name}: 4x input took ${(large / small).toFixed(1)}x time (${small.toFixed(1)}ms vs ${large.toFixed(1)}ms)`);
+  }
+});
+
+test('normalization-flag: ordinary zero-width characters in human text do not fire (#528)', () => {
+  const filler = ' We shipped the release on Monday and the team reviewed the logs together afterwards.';
+  const cases = [
+    ['emoji ZWJ sequence', 'My favorite reply was \u{1F469}\u200D\u{1F4BB} and a thumbs up.' + filler],
+    ['leading BOM', '\uFEFFHow to save modern media starts with paying writers.' + filler],
+    ['stray BOM between words', 'The plan worked. \uFEFFThen the budget ran out.' + filler],
+    ['ZWNJ inside a Persian word', 'The word \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 means I want.' + filler],
+    ['ZWSP before a line break', 'The plan worked\u200B\nThen the budget ran out.' + filler],
+  ];
+  for (const [name, text] of cases) {
+    const r = AIDetector.analyzeText(text);
+    assert.ok(!r.issues.some((i) => i.type === 'normalization-flag'), name);
+  }
+});
+
+test('normalization-flag: long runs, lookalike neighbours and combining marks still count (#530 review)', () => {
+  const filler = ' We shipped the release on Monday and the team reviewed the logs together afterwards.';
+  const flagText = (word) => (AIDetector.analyzeText(`We must ${word} into the details.` + filler).issues
+    .find((i) => i.type === 'normalization-flag') || {}).text;
+  assert.equal(flagText('del' + '\u200B'.repeat(18) + 've'), '18 zero-width + 0 homoglyph swaps');
+  assert.equal(flagText('del' + '\u200B'.repeat(40) + 've'), '40 zero-width + 0 homoglyph swaps');
+  assert.equal(flagText('d\u200D\u0435lve'), '1 zero-width + 1 homoglyph swap');
+  assert.equal(flagText('d\u200C\u0435lve'), '1 zero-width + 1 homoglyph swap');
+  assert.equal(flagText('cafe\u0301\u200Bs'), '1 zero-width + 0 homoglyph swaps');
+  assert.equal(flagText('caf\u00E9\u200Bs'), '1 zero-width + 0 homoglyph swaps');
+});
+
+test('normalization-flag: zero-width characters inside a Latin word still fire (#528)', () => {
+  const filler = ' We shipped the release on Monday and the team reviewed the logs together afterwards.';
+  for (const [name, word] of [['ZWSP', 'del\u200Bve'], ['ZWJ', 'del\u200Dve'], ['ZWNJ', 'del\u200Cve'], ['BOM', 'del\uFEFFve']]) {
+    const r = AIDetector.analyzeText(`We must ${word} into the details.` + filler);
+    const flag = r.issues.find((i) => i.type === 'normalization-flag');
+    assert.ok(flag, name);
+    assert.equal(flag.text, '1 zero-width + 0 homoglyph swaps', name);
+  }
+});
+
+test('differential snapshots: every stored entry is still checked', () => {
+  if (snapshotChecker.regenerate) {
+    snapshotChecker.write();
+    console.log(`    wrote ${SNAPSHOT_PATH}`);
+    return;
+  }
+  assert.deepEqual(snapshotChecker.unchecked(), [], 'snapshot entries that no test checks');
+});
+
+test('differential snapshots: under CI, a regenerate request still checks, and a mismatch fails', () => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'detector-snapshots-'));
+  try {
+    const file = path.join(dir, 'snapshots.json');
+    const result = AIDetector.analyzeText('We moved — slowly — to the new host. Then the disks failed — twice — in one week.');
+    const wrong = JSON.parse(JSON.stringify(result));
+    wrong.score += 1;
+    const stored = `{\n  "g": {\n    "case (plain)": ${JSON.stringify(wrong)}\n  }\n}\n`;
+    fs.writeFileSync(file, stored);
+    const checker = createSnapshotChecker(file, { CI: 'true', REGENERATE_DETECTOR_SNAPSHOTS: '1' });
+    assert.equal(checker.regenerate, false);
+    assert.equal(checker.refusedUnderCi, true);
+    assert.equal(checker.check('g', 'case', 'plain', result), 'case (plain)', 'the wrong stored score must not be accepted');
+    assert.throws(() => checker.write(), /never under CI/);
+    assert.equal(fs.readFileSync(file, 'utf8'), stored, 'the fixture is not rewritten');
+    // Must still pass: without CI the same request regenerates.
+    assert.equal(createSnapshotChecker(file, { REGENERATE_DETECTOR_SNAPSHOTS: '1' }).regenerate, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('differential snapshots: a missing property differs from one set to undefined', () => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'detector-snapshots-'));
+  try {
+    const file = path.join(dir, 'snapshots.json');
+    const text = 'We moved slowly to the new host. Then the disks failed twice in one week.';
+    const result = AIDetector.analyzeText(text);
+    assert.ok('sourceModeFallback' in result.stats, 'precondition: the stats carry sourceModeFallback');
+    const writer = createSnapshotChecker(file, { REGENERATE_DETECTOR_SNAPSHOTS: '1' });
+    writer.check('g', 'case', 'plain', result);
+    writer.write();
+    const checker = createSnapshotChecker(file, {});
+    assert.equal(checker.check('g', 'case', 'plain', AIDetector.analyzeText(text)), null);
+    const missing = AIDetector.analyzeText(text);
+    delete missing.stats.sourceModeFallback;
+    assert.equal(checker.check('g', 'case', 'plain', missing), 'case (plain)', 'a dropped property must not match');
+    const lookalike = AIDetector.analyzeText(text);
+    lookalike.stats.sourceModeFallback = { $undefined: true };
+    assert.equal(checker.check('g', 'case', 'plain', lookalike), 'case (plain)', 'a literal marker-shaped object must not match undefined');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 if (failed > 0) {
   console.error(`\n${failed} test(s) failed`);
