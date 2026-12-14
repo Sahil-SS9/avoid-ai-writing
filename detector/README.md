@@ -349,6 +349,10 @@ node detector/validate.js before.md after.md   # exits 1 on a preservation error
 **Mechanical preservation errors:** fenced code modified or dropped, YAML
 frontmatter changed, blockquote reworded, table cell changed, inline code
 removed, URL or file path lost, or heading count/nesting changed.
+The validator compares destinations in single-line Markdown links, images,
+and reference definitions, including balanced parentheses and angle-bracketed
+paths with spaces. Review multiline links and the association of reference
+labels with their destinations separately.
 
 The default `residualPolicy: "error"` also blocks `residual-grew`, preserving
 existing API and CLI gates. This is a quality-policy failure, not evidence of
@@ -396,8 +400,9 @@ stems, `negation-dropped` otherwise), every hedge (`hedge-dropped`), or the qual
 sentence with its best rewritten match; see
 [preservation validator](../docs/preservation-validator.md) for what stays
 silent. Number comparisons are literal:
-`2` to `two` may warn without being wrong. Added or removed prose claims can
-escape every mechanical check. Separately review meaning, facts, units,
+`2` to `two` may warn without being wrong. Only the digits are compared, so
+`200ms` equals `200 ms` and a changed unit alone does not warn. Added or
+removed prose claims can escape every mechanical check. Separately review meaning, facts, units,
 negation, causality, and uncertainty. A mechanical pass is not semantic proof.
 
 Two edits this skill documents as correct are carved out so the validator never

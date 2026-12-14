@@ -1,7 +1,7 @@
 ---
 name: avoid-ai-writing
 description: Audit and rewrite content to remove AI writing patterns ("AI-isms"). Use this skill when asked to "remove AI-isms," "clean up AI writing," "edit writing for AI patterns," "audit writing for AI tells," or "make this sound less like AI." Supports a detect-only mode, an edit-in-place mode for files, a structure mode that audits a piece's skeleton, an optional voice profile (casual / professional / technical / warm / blunt), and an iterate-to-convergence pass.
-version: 3.41.0
+version: 3.42.0
 license: MIT
 compatibility: Any AI coding assistant that supports agentskills.io SKILL.md format (Claude Code, Cursor, VS Code Copilot, Hermes Agent, OpenHands, etc.) or OpenClaw. No external tools or APIs required.
 metadata:
@@ -23,6 +23,7 @@ Before auditing or rewriting any text, read [references/patterns.md](references/
 <!-- reference-loading:end -->
 
 ## Editing contract
+
 Apply this contract before turning a pattern match into a change. A candidate
 match is text worth checking. It becomes a finding only after the rule's pass
 conditions, context exceptions, and the surrounding meaning have been read. A
@@ -102,6 +103,7 @@ SKILL.md keeps only the always-on rules; everything else moved here verbatim (no
 - [`references/modes.md`](references/modes.md) — This skill operates in one of four modes:
 - [`references/severity-tiers.md`](references/severity-tiers.md) — Not all AI-isms are equal. When doing a quick pass or triaging a large document, prioritize by ...
 - [`references/self-reference-escape-hatch.md`](references/self-reference-escape-hatch.md) — When writing *about* AI writing patterns (blog posts, tutorials, skill documentation like this ...
+- [`references/personal-voice-in-rewrite-and-edit.md`](references/personal-voice-in-rewrite-and-edit.md) — Use one optional reference. `--voice-profile PATH` reads the writer's [Write Like Me](https://g...
 - [`references/house-style-optional-style-config-or-guide.md`](references/house-style-optional-style-config-or-guide.md) — `--style` copyedits to a house style on top of the de-AI pass (which always runs). No bundled g...
 - [`references/output-format.md`](references/output-format.md) — Before delivering prose to a specific surface, check how that surface renders single newlines. ...
 - [`references/tone-calibration.md`](references/tone-calibration.md) — The goal is writing that sounds like a person wrote it. Direct. Specific. State each claim at t...

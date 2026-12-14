@@ -6,6 +6,12 @@
 
 Before delivering prose to a specific surface, check how that surface renders single newlines. For GitHub issue/PR bodies, chat, web copy, and other destinations, unwrap hard-wrapped paragraphs only when single newlines remain visible in the rendered result, so sentences do not break at an arbitrary editor column. Keep intentional line breaks in poetry, lists, code, addresses, and other structured text. If the destination is unknown, preserve the source layout and say that the rendered view was not checked; do not treat a fixed-width Markdown source file as a defect merely because its lines wrap.
 
+### Optional edit receipt
+
+Only in rewrite or edit mode, `--receipt` requests a Markdown table and `--receipt json` requests a JSON block in place of the change summary. Keep the normal final text and verification rules. Use one row per actual diff hunk in source order. Include the line, original and replacement spans, the catalog heading or detector type, severity (P0, P1 or P2) and the reason. For an explicit transformation name the request and use severity `requested`. Count edits by rule and record actual editing passes. List retained findings separately with the reason for each, including voice choices, protected content, context exceptions and source gaps. Keep private references out of the report.
+
+Use `node scripts/edit-receipt.js ORIGINAL FINAL --json` to draft the receipt. In a private scratch copy set `passes`, each change's `rule`, `severity` and `reason`, and `retained` entries with `item` and `reason`. Rerun with `--notes COPY` and add `--json` for JSON output. Report mechanical failures and protected changes. If the tool cannot run, label the receipt model-only. Never invent reasons to complete a row. Report unexplained edits as verification failures.
+
 ### Rewrite mode (default)
 
 Complete the audit, authorized editing passes, marks pass, and available verification before responding. Return the full rewritten content exactly once, under **Final rewrite**. Never publish a first-pass draft and then supersede it with another full version.
@@ -60,7 +66,7 @@ Confirm you re-read the file and state whether any further justified in-scope ed
 node detector/validate.js --residual-policy warn <original> <rewritten>
 ```
 
-This editorial policy keeps mechanical preservation errors blocking and reports residual pattern growth as a quality warning. Review each residual finding for applicability; a higher count alone does not establish content damage or authorize another edit. It also warns about possible claim changes, such as a lost negation, hedge or approximation; check each against the source. When the mechanical checks pass, report that no mechanical preservation errors were found, not that meaning was verified. Check facts, added or removed claims, quantities, uncertainty, and user-authorized changes separately. Rewording headings and stripping AI tracking parameters from URLs remain documented carve-outs.
+This editorial policy keeps mechanical preservation errors blocking and reports residual pattern growth as a quality warning. Review each residual finding for applicability; a higher count alone does not establish content damage or authorize another edit. It also warns about possible claim changes, such as a lost negation, hedge or approximation; check each against the source. When the mechanical checks pass, report that no mechanical preservation errors were found, not that meaning was verified. For each changed claim, compare actor, action, recipient, quantity, conditions and uncertainty against the source. Check both directions for omissions and unsupported additions, including reactions or endorsements. Review user-authorized changes separately. Rewording headings and stripping AI tracking parameters from URLs remain documented carve-outs.
 
 The validator does not know which protected changes the user specifically requested. Retain its actual result and review such differences against the user's scope in a separate model-only assessment. Report an authorized difference as requiring that scope review instead of automatically restoring the original or calling the deterministic check a pass. Other protected content must still be preserved; a general style or voice request does not authorize changing it.
 
