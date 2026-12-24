@@ -44,7 +44,7 @@ For your own voice, give the agent a [Write Like Me](https://github.com/conorbro
 
 These options belong to the agent skill. The detector CLI does not read your writing samples. [How personal voice works](SKILL.md#personal-voice-in-rewrite-and-edit)
 
-**[Try the writing playground](https://avoid-ai-writing.cmbronsdon.chatgpt.site)** or [run it offline](playground/). Explore a sample or compare a revision with its original. Text stays in the browser. Exported reports contain excerpts.
+**[Check a draft in your browser](https://chainofthought.show/ai-writing/?utm_source=github&utm_medium=referral&utm_campaign=repo-readme&utm_content=avoid-ai-writing)**, no install needed. To compare a revision with its original, [run the playground offline](playground/). Text stays in the browser. Exported reports contain excerpts.
 
 For a record of each edit, request [an edit receipt](docs/edit-receipts.md) with `--receipt` or `--receipt json`. To look for repeated passages across sections, run the [experimental repetition review](docs/repetition.md) separately.
 
@@ -220,7 +220,7 @@ In **structure mode** (`--mode structure`), the skill returns the numbered **Ske
 
 ## Pattern reference
 
-> Representative examples from the catalog — not the exhaustive list (that's [`references/patterns.md`](./references/patterns.md)). The skill's human-facing prose catalog and the [detector engine](./detector/) use **different counts on purpose**: the engine implements 58 `type` categories because it splits the vocabulary tiers and adds stylometric/fingerprint signals (punctuation distribution, function-word entropy, bypass-trick detection) that work as math over a document rather than as a rule you'd look up. The two are mapped in [`detector/CATEGORIES.md`](./detector/CATEGORIES.md); don't "fix" one count to match the other.
+> Representative examples from the catalog — not the exhaustive list (that's [`references/patterns.md`](./references/patterns.md)). The skill's human-facing prose catalog and the [detector engine](./detector/) use **different counts on purpose**: the engine implements 59 `type` categories because it splits the vocabulary tiers and adds stylometric/fingerprint signals (punctuation distribution, function-word entropy, bypass-trick detection) that work as math over a document rather than as a rule you'd look up. The two are mapped in [`detector/CATEGORIES.md`](./detector/CATEGORIES.md); don't "fix" one count to match the other.
 
 ### Content Patterns
 
@@ -405,7 +405,7 @@ The gate fails a file whose deterministic finding count exceeds a threshold, as 
 
 ### Use the detector over MCP
 
-[`avoid-ai-writing-mcp`](https://github.com/conorbronsdon/avoid-ai-writing-mcp) wraps the published detector as a local stdio MCP server with two read-only tools and no rewrite tool. [`docs/mcp.md`](docs/mcp.md) covers what it exposes and how it pins its detector version; the MCP repository owns the install steps.
+[`avoid-ai-writing-mcp`](https://github.com/conorbronsdon/avoid-ai-writing-mcp) wraps the published detector as a local stdio MCP server with three read-only tools and no rewrite tool. [`docs/mcp.md`](docs/mcp.md) covers what it exposes and how it pins its detector version; the MCP repository owns the install steps.
 
 ### Check protected content after a rewrite
 
@@ -448,6 +448,13 @@ guardrails first.
 - [What I'm building](https://conorbronsdon.com/builds/?utm_source=github&utm_medium=referral&utm_campaign=repo-readme&utm_content=avoid-ai-writing) — public projects across agent skills, MCP servers, creator tools, and Mojo.
 - [Chain of Thought](https://chainofthought.show/?utm_source=github&utm_medium=referral&utm_campaign=repo-readme&utm_content=avoid-ai-writing) — conversations with the people shipping AI systems.
 - [repo-audit](https://github.com/conorbronsdon/repo-audit) — checks whether repository claims are enforced, advisory, or guidance.
+- [write-like-me](https://github.com/conorbronsdon/write-like-me) — builds a voice profile from your own writing, then drafts and checks text against it.
+- [fact-check](https://github.com/conorbronsdon/fact-check) — extracts every checkable claim in a draft and tries to refute each against primary sources.
+- [grokkable-output](https://github.com/conorbronsdon/grokkable-output) — makes agent replies readable in one pass: verdict first, claims that trace to evidence.
+- [context-drift](https://github.com/conorbronsdon/context-drift) — finds copied facts, vendored skills, and agent instruction files that have gone stale.
+- [agent-skill-builder](https://github.com/conorbronsdon/agent-skill-builder) — builds agent skills with spec-current frontmatter and a validator that fails on drift.
+- [demo-gif-skill](https://github.com/conorbronsdon/demo-gif-skill) — adds a reproducible demo GIF to a repo's README.
+- [postlint-mcp](https://github.com/conorbronsdon/postlint-mcp) — checks a social post against each platform's real character limits over MCP.
 
 ## Credits
 
