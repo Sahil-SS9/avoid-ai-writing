@@ -12,7 +12,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { buildSkill, buildExamplesReadme, commandProblems, replaceOnce } = require('./directory-skill');
+const { buildSkill, buildExamplesReadme, buildPatterns, buildReadme, buildManifest, flattenLinks, commandProblems, remoteLinkProblems, replaceOnce } = require('./directory-skill');
 
 const root = path.resolve(__dirname, '..');
 const directoryRoot = path.join(root, 'plugins', 'avoid-ai-writing-directory');
@@ -41,17 +41,20 @@ const MANIFEST_KEYS = new Set([
 // apart from an optional .claude-plugin icon. Files listed in BUILT are not
 // byte copies: they must equal their source run through directory-skill.js.
 const EXPECTED = {
+  'README.md': 'docs/claude-plugin.md',
   '.claude-plugin/plugin.json': 'plugins/avoid-ai-writing/.claude-plugin/plugin.json',
   'skills/avoid-ai-writing/SKILL.md': 'SKILL.md',
   'skills/avoid-ai-writing/references/patterns.md': 'references/patterns.md',
-  'skills/avoid-ai-writing/detector/CATEGORIES.md': 'detector/CATEGORIES.md',
 };
 for (const name of fs.readdirSync(path.join(root, 'examples'))) {
   EXPECTED[`skills/avoid-ai-writing/examples/${name}`] = `examples/${name}`;
 }
 const BUILT = {
+  'README.md': buildReadme,
+  '.claude-plugin/plugin.json': buildManifest,
   'skills/avoid-ai-writing/SKILL.md': buildSkill,
   'skills/avoid-ai-writing/examples/README.md': buildExamplesReadme,
+  'skills/avoid-ai-writing/references/patterns.md': buildPatterns,
 };
 
 function walk(dir, prefix = '') {
@@ -197,6 +200,78 @@ check('command check rejects a bundled command added to the skill', () => {
   }
 });
 
+// The directory's policy bars a skill from pulling its instructions from an
+// outside address, so a file this copy ships must be linked locally.
+const shippedMarkdown = walk(directoryRoot).filter((rel) => rel.endsWith('.md'));
+check('directory copy links the files it ships locally', () => {
+  for (const rel of shippedMarkdown) {
+    const text = fs.readFileSync(path.join(directoryRoot, rel), 'utf8');
+    assert.deepStrictEqual(remoteLinkProblems(text, rel), []);
+    for (const m of text.matchAll(/\]\((?!https?:|mailto:|#)([^)#\s]+\.md)(?:#([^)\s]+))?\)/g)) {
+      const target = path.join(directoryRoot, path.posix.dirname(rel), m[1]);
+      assert.ok(fs.existsSync(target), `${rel}: ${m[1]} is not shipped`);
+      if (!m[2]) continue;
+      const anchors = [...fs.readFileSync(target, 'utf8').matchAll(/^#{1,6} (.+)$/gm)]
+        .map((h) => h[1].trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-'));
+      assert.ok(anchors.includes(m[2]), `${rel}: no heading for #${m[2]} in ${m[1]}`);
+    }
+  }
+  const skill = fs.readFileSync(path.join(directoryRoot, 'skills/avoid-ai-writing/SKILL.md'), 'utf8');
+  assert.ok(skill.includes('[Structure mode](references/patterns.md#structure-mode)'));
+  const examples = fs.readFileSync(path.join(directoryRoot, 'skills/avoid-ai-writing/examples/README.md'), 'utf8');
+  assert.ok(!/write.like.me|\bvale\b/i.test(skill + examples), 'the skill names another tool to run');
+  assert.ok(!/\]\(https?:/.test(examples), 'the config guide sends the model to an outside page');
+});
+
+// The README is for people, so it may link the policy pages. Everything the
+// model follows names its sources without linking out.
+check('directory copy instructions link to no outside page', () => {
+  for (const rel of shippedMarkdown.filter((r) => r !== 'README.md')) {
+    // Inline, reference-style and bare links alike; the frontmatter names the repository.
+    const text = fs.readFileSync(path.join(directoryRoot, rel), 'utf8').replace(/^---\r?\n[\s\S]*?\n---\r?\n/, '');
+    assert.deepStrictEqual(text.match(/https?:\/\/\w\S*/g), null, rel);
+  }
+  assert.strictEqual(flattenLinks('See [a [b] c](https://x.org/y_(z)), [local](a.md) and [Liang](https://arxiv.org/abs/2304.02819v1).'),
+    'See a [b] c, [local](a.md) and Liang (arXiv 2304.02819).');
+  assert.strictEqual(flattenLinks('the [results](https://github.com/conorbronsdon/avoid-ai-writing/tree/77a859acdd87ad1b7450e46a1d1651f2b3007833/docs/x)'), 'the results (docs/x at 77a859a)');
+  assert.strictEqual(flattenLinks('[Liang](https://arxiv.org/abs/2304.02819v1) (arXiv 2304.02819, 2023)'), 'Liang (arXiv 2304.02819, 2023)');
+});
+
+// Without its own README the plugin is judged by the repository's, which
+// covers other packages and their install commands.
+check('directory copy ships a README that says what the plugin runs, sends and installs', () => {
+  const readme = fs.readFileSync(path.join(directoryRoot, 'README.md'), 'utf8');
+  for (const line of ['It runs no code.', 'It sends nothing anywhere and fetches nothing.', 'It installs nothing']) assert.ok(readme.includes(line), line);
+  assert.ok((readme.match(/^\d+\. "/gm) || []).length >= 3, 'the README needs at least three example requests');
+  assert.ok(!/\]\(\.\.\//.test(readme), 'the README links outside the plugin folder');
+  assert.ok(!/\/plugin (?:install|marketplace)|marketplace/i.test(readme), 'the README points to another plugin');
+});
+
+check('directory copy does not offer to hide AI use or promise a detector', () => {
+  const read = (rel) => fs.readFileSync(path.join(directoryRoot, rel), 'utf8');
+  const skill = read('skills/avoid-ai-writing/SKILL.md');
+  const patterns = read('skills/avoid-ai-writing/references/patterns.md');
+  assert.ok(skill.includes('Never remove a statement that AI was used'));
+  assert.ok(patterns.includes('This copy of the skill ships no detector.'));
+  assert.ok(!/can also be evaded|stripping AI tracking parameters/.test(skill));
+  assert.ok(!/strip every markup token|strip the AI-referrer|fingerprints|is the signature/.test(patterns));
+  for (const rel of shippedMarkdown) assert.ok(!read(rel).includes('CATEGORIES.md'), `${rel} names a file that is not shipped`);
+  const { keywords } = JSON.parse(read('.claude-plugin/plugin.json'));
+  assert.ok(!keywords.includes('humanize') && !keywords.includes('ai-detection'));
+});
+
+check('remote link check fires on shipped files only', () => {
+  const base = 'https://github.com/conorbronsdon/avoid-ai-writing/';
+  for (const url of [`${base}blob/main/references/patterns.md#x`, `${base}raw/v3/SKILL.md`,
+    'https://raw.githubusercontent.com/conorbronsdon/avoid-ai-writing/main/examples/README.md']) {
+    assert.strictEqual(remoteLinkProblems(`See [x](${url}).`, 'f').length, 1, url);
+  }
+  for (const url of [`${base}issues/88`, `${base}blob/main/README.md#house-style-is-a-different-job`,
+    `${base}tree/main/evals/l2-persuade/2026-11-29`, 'references/patterns.md']) {
+    assert.deepStrictEqual(remoteLinkProblems(`See [x](${url}).`, 'f'), [], url);
+  }
+});
+
 check('directory-skill.js refuses a canonical passage it no longer recognizes', () => {
   const skill = fs.readFileSync(path.join(root, 'SKILL.md'), 'utf8');
   assert.throws(() => buildSkill(skill.replace('node scripts/edit-receipt.js', 'node scripts/receipt.js')), /anchor for edit receipt/);
@@ -247,7 +322,7 @@ check('directory copy ships the skill files the scanner reviews', () => {
 // Mutation controls: each change must make the checker report a violation,
 // and the untouched copy must stay clean, so the checks above can fail.
 const MUST_FAIL = [
-  ['a .js file', (d) => fs.writeFileSync(path.join(d, 'skills/avoid-ai-writing/detector/patterns.js'), 'module.exports = {};\n'), /extension "\.js"/],
+  ['a .js file', (d) => fs.writeFileSync(path.join(d, 'skills/avoid-ai-writing/patterns.js'), 'module.exports = {};\n'), /extension "\.js"/],
   ['an SVG outside the icon slot', (d) => fs.writeFileSync(path.join(d, 'skills/avoid-ai-writing/logo.svg'), '<svg/>'), /extension "\.svg"/],
   ['an SVG icon', (d) => fs.writeFileSync(path.join(d, '.claude-plugin/icon.svg'), '<svg/>'), /extension "\.svg"/],
   ['an upper-case icon name', (d) => {
@@ -330,11 +405,11 @@ check('parity check rejects an edited, missing, or extra file', () => {
   try {
     copyTree(directoryRoot, tmp);
     fs.appendFileSync(path.join(tmp, 'skills/avoid-ai-writing/SKILL.md'), '\nforked line\n');
-    fs.rmSync(path.join(tmp, 'skills/avoid-ai-writing/detector/CATEGORIES.md'));
+    fs.rmSync(path.join(tmp, 'skills/avoid-ai-writing/examples/prose.json'));
     fs.writeFileSync(path.join(tmp, 'skills/avoid-ai-writing/notes.md'), '# x\n');
     const problems = parityProblems(tmp);
     assert.ok(problems.includes('skills/avoid-ai-writing/SKILL.md: differs from SKILL.md as built by directory-skill.js'), JSON.stringify(problems));
-    assert.ok(problems.includes('skills/avoid-ai-writing/detector/CATEGORIES.md: missing'), JSON.stringify(problems));
+    assert.ok(problems.includes('skills/avoid-ai-writing/examples/prose.json: missing'), JSON.stringify(problems));
     assert.ok(problems.includes('skills/avoid-ai-writing/notes.md: unexpected file'), JSON.stringify(problems));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

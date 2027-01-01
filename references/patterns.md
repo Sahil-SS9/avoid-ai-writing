@@ -189,9 +189,9 @@ No frequency ratio is claimed for current models until this repo measures the ra
 | beacon (metaphor) | example, guide, source of hope (name what provides the example or guidance) |
 | testament to | shows, proves, demonstrates |
 | robust | strong, reliable, solid |
-| comprehensive | thorough, complete, full |
+| comprehensive (not the accounting terms "comprehensive income" and "comprehensive loss") | thorough, complete, full |
 | cutting-edge | latest, newest, advanced |
-| leverage (verb) | use |
+| leverage (verb; not the noun, as in "leverage ratio") | use |
 | pivotal | important, key, critical |
 | underscores | shows, highlights (cut a trailing "…, underscoring its importance" tail instead of swapping the participle) |
 | meticulous / meticulously | careful, detailed, precise |
@@ -580,7 +580,7 @@ Slot-fill constructions read as interchangeable boilerplate. If a phrase has a b
 - Review title-case subheadings such as "Strategic Negotiations And Key Partnerships" when the surrounding document uses sentence case. Use sentence case for subheadings; reserve title case for the piece's main title when the house style calls for it.
 
 ### Hyphenated modifier stacking
-- Stacked compound modifiers: "a high-quality, well-architected, future-proof solution." The individual hyphens may be correct; the problem is the density. Cut to the modifier that matters. In [this repository’s exploratory counts](https://github.com/conorbronsdon/avoid-ai-writing/tree/77a859acdd87ad1b7450e46a1d1651f2b3007833/docs/research/hape-2026-11) on [HAP-E](https://huggingface.co/datasets/browndw/human-ai-parallel-corpus) ([dataset paper](https://arxiv.org/abs/2410.16107)), the literal comma-separated hyphen-pair regex matched 32–43 per million words in GPT-4o, GPT-4o-mini and Llama 3 Instruct continuations (2024 models), against 53.1 in the matched human text. This measures a narrow text shape, not every grammatical modifier stack. The corpus has no dedicated marketing register. Review density as an editing problem; this sample does not establish authorship. Adapted from `blader/humanizer` P26.
+- Stacked compound modifiers: "a high-quality, well-architected, future-proof solution." The individual hyphens may be correct; the problem is the density. Cut to the modifier that matters. In [this repository’s exploratory counts](https://github.com/conorbronsdon/avoid-ai-writing/tree/77a859acdd87ad1b7450e46a1d1651f2b3007833/docs/research/hape-2026-11) on [HAP-E](https://huggingface.co/datasets/browndw/human-ai-parallel-corpus) ([dataset paper](https://arxiv.org/abs/2410.16107)), the literal comma-separated hyphen-pair regex matched 32–43 per million words in GPT-4o, GPT-4o-mini and Llama 3 Instruct continuations (2024 models), against 53.1 in the matched human text. Those counts have no confidence intervals, so read them as no sign that these models stack modifiers more than people do, not as proof that they do it less. This measures a narrow text shape, not every grammatical modifier stack. The corpus has no dedicated marketing register. Review density as an editing problem; this sample does not establish authorship. Adapted from `blader/humanizer` P26.
 
 ### Unnecessary hyphenation
 - Check welded open noun phrases: "research-impact aggregator" becomes "research impact aggregator," "data-source strategy" becomes "data source strategy," and "Python-package usage" becomes "Python package usage."

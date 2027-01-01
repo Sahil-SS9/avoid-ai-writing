@@ -163,6 +163,10 @@ function existenceRule(rule) {
   return { yaml: lines.join('\n') + '\n', count: tokens.length };
 }
 
+// YAML reads "key: value" only when the key is at most 1,024 characters, so a
+// longer pattern needs the explicit "? key" form. Vale rejects the file otherwise.
+const swapRow = ([k, v]) => (yq(k).length > 1000 ? `  ? ${yq(k)}\n  : ${yq(v)}` : `  ${yq(k)}: ${yq(v)}`);
+
 /** Tier 1: a single word table plus phrase regexes, both carrying replacements. */
 function tier1Rules() {
   const words = T.tier1.words.map((e) => [e.word, e.replace]);
@@ -200,7 +204,7 @@ function tier1Rules() {
     `ignorecase: true`,
     `nonword: true`,
     `swap:`,
-    ...rows.map(([k, v]) => `  ${yq(k)}: ${yq(v)}`),
+    ...rows.map(swapRow),
   ].join('\n') + '\n';
   return {
     files: {
@@ -434,8 +438,25 @@ function build() {
   return files;
 }
 
+const USAGE = `Usage:
+  node scripts/build-vale.js            write the generated Vale style
+  node scripts/build-vale.js --check    fail if output differs
+  node scripts/build-vale.js --help     this list; no build`;
+
 function main() {
-  const check = process.argv.includes('--check');
+  const args = process.argv.slice(2);
+  const allowed = ['--check', '--help', '-h'];
+  const unknown = args.find((a) => !allowed.includes(a));
+  if (unknown !== undefined) {
+    console.error(`Error: Unknown argument ${JSON.stringify(unknown)}. Use --check or --help.`);
+    process.exitCode = 2;
+    return;
+  }
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(USAGE);
+    return;
+  }
+  const check = args.includes('--check');
   const files = build();
   if (check) {
     let diff = 0;
